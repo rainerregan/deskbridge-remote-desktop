@@ -1,6 +1,6 @@
 [package]
 name = "deskbridge-viewer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Shows a DeskBridge host's screen in a window and forwards your mouse and keyboard"
 
@@ -9,9 +9,10 @@ anyhow = "1.0.105"
 bytemuck = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cpal = "0.18.2"
-deskbridge-clipboard = { version = "0.2.1", path = "../clipboard" }
-deskbridge-files = { version = "0.2.1", path = "../files" }
-deskbridge-protocol = { version = "0.2.1", path = "../protocol" }
+deskbridge-clipboard = { version = "0.3.0", path = "../clipboard" }
+deskbridge-files = { version = "0.3.0", path = "../files" }
+deskbridge-protocol = { version = "0.3.0", path = "../protocol" }
+deskbridge-video = { version = "0.3.0", path = "../video" }
 env_logger = "0.11.13"
 fast_image_resize = "6.2.0"
 log = "0.4.35"

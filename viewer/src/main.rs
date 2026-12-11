@@ -29,7 +29,7 @@ use deskbridge_protocol::{
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use app::{App, Files, Options, Stats, UserEvent};
-use screen::{Screen, apply_update};
+use screen::{Screen, Video, apply_update};
 
 /// How long to wait between reconnect attempts.
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
@@ -320,16 +320,30 @@ impl SoundTally {
 fn snapshot(conn: Connection, path: &Path, args: &Args) -> Result<()> {
     let Connection { stream, mut reader, mut writer, .. } = conn;
     let start = Instant::now();
+    let mut video = Video::start();
+    writer.send(&ViewerMsg::VideoSupport { h264: video.supported() })?;
     if !args.no_audio {
         writer.send(&ViewerMsg::SetAudio { enabled: true })?;
-        writer.flush()?;
     }
+    writer.flush()?;
     let screen = Mutex::new(Screen::new());
     let (mut received, mut bytes) = (0, 0usize);
     let mut sound = SoundTally::default();
     while received < args.snapshot_updates {
-        let update = match reader.recv()? {
-            HostMsg::Frame(update) => update,
+        let (seq, applied, what) = match reader.recv()? {
+            HostMsg::Frame(update) => {
+                let kinds = update.rects.iter().map(|r| r.encoding).collect::<std::collections::BTreeSet<_>>();
+                let what = format!("{} rects {kinds:?}", update.rects.len());
+                (update.seq, apply_update(&screen, &update), what)
+            }
+            HostMsg::Video(frame) => {
+                let what = format!(
+                    "video{}, {} regions",
+                    if deskbridge_video::h264::is_keyframe(&frame.h264) { " keyframe" } else { "" },
+                    frame.regions.len()
+                );
+                (frame.seq, video.apply(&screen, &frame), what)
+            }
             HostMsg::Audio(chunk) => {
                 sound.add(&chunk);
                 continue;
@@ -337,19 +351,16 @@ fn snapshot(conn: Connection, path: &Path, args: &Args) -> Result<()> {
             _ => continue,
         };
         bytes += reader.last_len();
-        if !apply_update(&screen, &update) {
+        if !applied {
             writer.send(&ViewerMsg::RequestFullFrame)?;
+            if !video.supported() {
+                writer.send(&ViewerMsg::VideoSupport { h264: false })?;
+            }
         }
-        writer.send(&ViewerMsg::Ack { seq: update.seq })?;
+        writer.send(&ViewerMsg::Ack { seq })?;
         writer.flush()?;
         received += 1;
-        log::info!(
-            "update {}: {} rects, {} KiB, {:?}",
-            update.seq,
-            update.rects.len(),
-            reader.last_len() / 1024,
-            update.rects.iter().map(|r| r.encoding).collect::<std::collections::BTreeSet<_>>()
-        );
+        log::info!("update {seq}: {what}, {} KiB", reader.last_len() / 1024);
     }
     let screen = screen.into_inner().unwrap();
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
@@ -530,9 +541,10 @@ impl Link {
         let Connection { stream, reader, mut writer, welcome } = conn;
         let _ = self.proxy.send_event(UserEvent::Connected(welcome.host_name));
 
-        // A new host session starts from nothing: ask for sound again, and
-        // pass on a clipboard change it missed.
-        let mut hello = Vec::new();
+        // A new host session starts from nothing: say what this viewer
+        // decodes, ask for sound again, and pass on a clipboard change it missed.
+        let mut video = Video::start();
+        let mut hello = vec![ViewerMsg::VideoSupport { h264: video.supported() }];
         if self.outlets.player.is_some() {
             hello.push(ViewerMsg::SetAudio { enabled: true });
         }
@@ -563,7 +575,7 @@ impl Link {
                 })
                 .expect("the system can start a thread")
         };
-        let reason = self.receive(reader);
+        let reason = self.receive(reader, &mut video);
         receiving.store(false, Ordering::Release);
         let _ = stream.shutdown(Shutdown::Both);
         let rx = sender.join().expect("the send thread does not panic");
@@ -571,10 +583,11 @@ impl Link {
     }
 
     /// Apply what the host sends until the connection fails. Returns why.
-    fn receive(&self, mut reader: Reader) -> String {
+    fn receive(&self, mut reader: Reader, video: &mut Video) -> String {
         loop {
-            let update = match reader.recv() {
-                Ok(HostMsg::Frame(update)) => update,
+            let (seq, applied) = match reader.recv() {
+                Ok(HostMsg::Frame(update)) => (update.seq, apply_update(&self.screen, &update)),
+                Ok(HostMsg::Video(frame)) => (frame.seq, video.apply(&self.screen, &frame)),
                 Ok(HostMsg::Clipboard(data)) => {
                     if let Some(clipboard) = &self.outlets.clipboard {
                         let _ = clipboard.send(data);
@@ -605,10 +618,13 @@ impl Link {
             };
             self.stats.updates.fetch_add(1, Ordering::Relaxed);
             self.stats.bytes.fetch_add(reader.last_len() as u64, Ordering::Relaxed);
-            if !apply_update(&self.screen, &update) {
+            if !applied {
                 let _ = self.tx.send(ViewerMsg::RequestFullFrame);
+                if !video.supported() {
+                    let _ = self.tx.send(ViewerMsg::VideoSupport { h264: false });
+                }
             }
-            let _ = self.tx.send(ViewerMsg::Ack { seq: update.seq });
+            let _ = self.tx.send(ViewerMsg::Ack { seq });
             if self.proxy.send_event(UserEvent::FrameReady).is_err() {
                 return "the window closed".into();
             }

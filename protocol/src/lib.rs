@@ -22,6 +22,10 @@
 //!    [`PEER_TIMEOUT`] treats the connection as lost.
 //! 9. The viewer sends [`ViewerMsg::Viewport`] when its window size settles,
 //!    so the host can pick a capture resolution.
+//! 10. A viewer that can decode H.264 says so with [`ViewerMsg::VideoSupport`].
+//!     The host may then send big or animated changes as [`HostMsg::Video`],
+//!     acked like frames and numbered in the same sequence. A video frame
+//!     and the tiles sent with it from the same capture share a number.
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -31,7 +35,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod hid;
 pub mod secure;
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const DEFAULT_PORT: u16 = 5960;
 
 /// How often the viewer pings the host.
@@ -81,6 +85,7 @@ pub enum HostMsg {
     Files(FileMsg),
     /// The answer to [`ViewerMsg::Ping`], echoing its `sent_us`.
     Pong { sent_us: u64 },
+    Video(VideoFrame),
 }
 
 /// Encrypted messages from the viewer.
@@ -101,6 +106,9 @@ pub enum ViewerMsg {
     Ping { sent_us: u64 },
     /// The viewer's window is `width` x `height` pixels.
     Viewport { width: u32, height: u32 },
+    /// Whether the viewer can decode [`HostMsg::Video`]. Without this the
+    /// host sends only [`HostMsg::Frame`].
+    VideoSupport { h264: bool },
 }
 
 /// File transfer, in either direction. The viewer starts every transfer:
@@ -204,6 +212,30 @@ pub struct Rect {
     pub h: u32,
     pub encoding: Encoding,
     pub data: Vec<u8>,
+}
+
+/// The whole screen as one H.264 access unit (Annex B; keyframes carry
+/// their SPS and PPS). The viewer decodes every one, in order, but copies
+/// only `regions` to its screen: everything else already shows what the
+/// host has, often sharper than this frame would.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct VideoFrame {
+    pub seq: u64,
+    /// The screen size, as in [`FrameUpdate`]. The host sends a [`FrameUpdate`]
+    /// of every pixel before video at a new size.
+    pub width: u32,
+    pub height: u32,
+    pub h264: Vec<u8>,
+    pub regions: Vec<Region>,
+}
+
+/// A rectangle of the screen, in pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -346,6 +378,17 @@ mod tests {
         assert_eq!((width, height), (2560, 1440));
         let HostMsg::Pong { sent_us } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
         assert_eq!(sent_us, 123_456);
+
+        wire.clear();
+        let region = Region { x: 64, y: 128, w: 640, h: 64 };
+        let video = VideoFrame { seq: 9, width: 3024, height: 1964, h264: vec![0, 0, 0, 1, 0x65], regions: vec![region] };
+        write_msg(&mut wire, &HostMsg::Video(video)).unwrap();
+        write_msg(&mut wire, &ViewerMsg::VideoSupport { h264: true }).unwrap();
+        let mut r = wire.as_slice();
+        let HostMsg::Video(v) = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((v.seq, v.width, v.h264.len(), v.regions[0]), (9, 3024, 5, region));
+        let ViewerMsg::VideoSupport { h264 } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert!(h264);
     }
 
     #[test]

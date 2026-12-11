@@ -24,12 +24,12 @@ use deskbridge_files::{Config, Direction, Event, Transfers, files_text, names_te
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter, SessionKeys};
 use deskbridge_protocol::{
     AudioChunk, ClipboardData, DEFAULT_PORT, FrameUpdate, HostHandshake, HostMsg, PEER_TIMEOUT, PROTOCOL_VERSION,
-    ViewerHandshake, ViewerMsg, read_msg, write_msg,
+    VideoFrame, ViewerHandshake, ViewerMsg, read_msg, write_msg,
 };
-use xcap::{FrameBufferPool, FrameReceiver, Monitor, OutputSize, VideoRecorder, VideoRecorderOptions};
+use xcap::{Frame, FrameBufferPool, FrameReceiver, Monitor, OutputSize, VideoRecorder, VideoRecorderOptions};
 
 use audio::AudioCapture;
-use encode::{Codec, Encoder};
+use encode::{Codec, Encoder, Update, VideoOptions};
 use input::{DisplayArea, Injector};
 
 /// Share this machine's screen with a DeskBridge viewer on your network.
@@ -59,6 +59,11 @@ struct Args {
     /// JPEG quality (1-100) for the jpeg and auto codecs.
     #[arg(long, default_value_t = 75, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
+    /// Video bitrate in Mbit/s while the screen moves (auto codec, with a
+    /// viewer that decodes video). Defaults to 0.15 bit per pixel per frame:
+    /// 53 on a Retina MacBook screen, 13 at its point size.
+    #[arg(long, value_name = "MBIT", value_parser = clap::value_parser!(u32).range(1..=500))]
+    bitrate: Option<u32>,
     /// How much detail to send from a Retina display (macOS).
     #[arg(long, value_enum, default_value_t = Resolution::Auto)]
     resolution: Resolution,
@@ -81,6 +86,9 @@ struct Args {
     /// Lines scrolled per mouse-wheel notch. Defaults to 3 on macOS, 1 on Windows.
     #[arg(long)]
     scroll_speed: Option<f32>,
+    /// Send a scrolling test page instead of the screen (for testing).
+    #[arg(long, hide = true)]
+    test_pattern: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
@@ -201,6 +209,8 @@ struct Shared {
     alive: AtomicBool,
     /// The viewer's window size as `width << 32 | height`, 0 until it says.
     viewport: AtomicU64,
+    /// The viewer can decode H.264.
+    video: AtomicBool,
 }
 
 impl Shared {
@@ -225,6 +235,7 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
         full_frame_requested: AtomicBool::new(false),
         alive: AtomicBool::new(true),
         viewport: AtomicU64::new(0),
+        video: AtomicBool::new(false),
     });
 
     let injector = if args.view_only {
@@ -455,6 +466,12 @@ fn input_loop(
             Ok(ViewerMsg::Viewport { width, height }) => {
                 shared.viewport.store((u64::from(width) << 32) | u64::from(height), Ordering::Release);
             }
+            Ok(ViewerMsg::VideoSupport { h264 }) => {
+                if !h264 {
+                    log::info!("the viewer cannot decode video: moving content goes out as JPEG");
+                }
+                shared.video.store(h264, Ordering::Release);
+            }
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 log::warn!(
                     "the viewer went silent for {} s (its PC may have gone to sleep or lost its network)",
@@ -487,12 +504,18 @@ fn stream_screen(
     // on a non-Retina display, there is just the one size.
     let can_switch = args.resolution == Resolution::Auto
         && cfg!(target_os = "macos")
-        && monitor.scale_factor().unwrap_or(1.0) > 1.0;
+        && monitor.scale_factor().unwrap_or(1.0) > 1.0
+        && !args.test_pattern;
     let mut size = if args.resolution == Resolution::Native { OutputSize::Native } else { OutputSize::Logical };
-    let (mut recorder, mut frames) = start_capture(monitor, args.fps, size, &pool)?;
+    let mut capture = if args.test_pattern {
+        Capture::Pattern(TestPattern::start(args.fps, args.resolution == Resolution::Points))
+    } else {
+        start_capture(monitor, args.fps, size, &pool)?
+    };
     let _awake = KeepAwake::start();
 
-    let mut encoder = Encoder::new(args.codec, args.quality);
+    let video = VideoOptions { fps: args.fps, bitrate: args.bitrate.map(|mbit| mbit.saturating_mul(1_000_000)) };
+    let mut encoder = Encoder::new(args.codec, args.quality, Some(video));
     let mut seq = 0u64;
     let mut stats = Stats::new();
 
@@ -511,18 +534,17 @@ fn stream_screen(
         if can_switch && let Some(viewport) = shared.viewport() {
             let wanted = wanted_size(size, viewport, points);
             if wanted != size {
-                let _ = recorder.stop();
-                (recorder, frames, size) = match start_capture(monitor, args.fps, wanted, &pool) {
-                    Ok((recorder, frames)) => {
+                capture.stop();
+                (capture, size) = match start_capture(monitor, args.fps, wanted, &pool) {
+                    Ok(capture) => {
                         let detail = if wanted == OutputSize::Native { "every pixel" } else { "the point size" };
                         log::info!("the viewer window is {}x{}: sending {detail}", viewport.0, viewport.1);
-                        (recorder, frames, wanted)
+                        (capture, wanted)
                     }
                     Err(e) => {
                         log::warn!("cannot change the capture size, keeping it: {e:#}");
                         shared.viewport.store(0, Ordering::Release); // don't retry until the window changes
-                        let (recorder, frames) = start_capture(monitor, args.fps, size, &pool)?;
-                        (recorder, frames, size)
+                        (start_capture(monitor, args.fps, size, &pool)?, size)
                     }
                 };
             }
@@ -530,44 +552,139 @@ fn stream_screen(
         if shared.full_frame_requested.swap(false, Ordering::AcqRel) {
             encoder.request_full();
         }
+        encoder.allow_video(shared.video.load(Ordering::Acquire));
 
-        let received = frames.recv_timeout(Duration::from_millis(50));
+        let received = capture.recv_timeout(Duration::from_millis(50));
         let now = Instant::now();
-        let rects = match received {
+        let update = match received {
             Ok(frame) if frame.raw.len() == frame.width as usize * frame.height as usize * 4 => {
-                let (rects, old) = encoder.encode_frame(frame.width, frame.height, frame.raw, now);
+                let (update, old) = encoder.encode_frame(frame.width, frame.height, frame.raw, now);
                 if let Some(old) = old {
                     pool.recycle(old);
                 }
-                rects
+                update
             }
             Ok(_) => continue, // not an 8-bit RGBA frame
-            Err(RecvTimeoutError::Timeout) => encoder.refresh(now),
+            Err(RecvTimeoutError::Timeout) => Update { video: None, rects: encoder.refresh(now) },
             Err(RecvTimeoutError::Disconnected) => break Err(anyhow::anyhow!("screen capture stopped")),
         };
-        if rects.is_empty() {
+        if update.is_empty() {
             continue;
         }
-
-        seq += 1;
-        let (width, height) = encoder.size();
-        let bytes: usize = rects.iter().map(|r| r.data.len()).sum();
-        let update = HostMsg::Frame(FrameUpdate { seq, width, height, rects });
-        if let Err(e) = send(writer, &update) {
-            break Err(e).context("viewer connection lost");
+        let video = update.video.is_some();
+        match send_update(writer, &mut seq, encoder.size(), update) {
+            Ok(bytes) => stats.record(bytes, video, now.elapsed()),
+            Err(e) => break Err(e).context("viewer connection lost"),
         }
-        stats.record(bytes, now.elapsed());
     };
-    let _ = recorder.stop();
+    capture.stop();
     result
 }
 
-fn start_capture(
-    monitor: &Monitor,
-    fps: u32,
-    size: OutputSize,
-    pool: &FrameBufferPool,
-) -> Result<(VideoRecorder, FrameReceiver)> {
+/// Send what changed: the video frame first, then any tiles. Both take the
+/// next sequence number, so flow control counts captures, not messages.
+/// Returns the bytes sent.
+fn send_update(writer: &Mutex<Writer>, seq: &mut u64, (width, height): (u32, u32), update: Update) -> io::Result<usize> {
+    *seq += 1;
+    let mut bytes = 0;
+    if let Some((h264, regions)) = update.video {
+        bytes += h264.len();
+        send(writer, &HostMsg::Video(VideoFrame { seq: *seq, width, height, h264, regions }))?;
+    }
+    if !update.rects.is_empty() {
+        bytes += update.rects.iter().map(|r| r.data.len()).sum::<usize>();
+        send(writer, &HostMsg::Frame(FrameUpdate { seq: *seq, width, height, rects: update.rects }))?;
+    }
+    Ok(bytes)
+}
+
+/// Where frames come from.
+enum Capture {
+    Screen(VideoRecorder, FrameReceiver),
+    /// `--test-pattern`
+    Pattern(TestPattern),
+}
+
+impl Capture {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Frame, RecvTimeoutError> {
+        match self {
+            Capture::Screen(_, frames) => frames.recv_timeout(timeout),
+            Capture::Pattern(pattern) => pattern.frames.recv_timeout(timeout),
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Capture::Screen(recorder, _) => {
+                let _ = recorder.stop();
+            }
+            Capture::Pattern(pattern) => pattern.stop.store(true, Ordering::Release),
+        }
+    }
+}
+
+/// A Retina-sized test page that, every 8 seconds, scrolls down for two,
+/// rests, scrolls back up for two, rests, then animates a small box for 1.5.
+/// Frames only come while something moves, as from a real screen.
+struct TestPattern {
+    frames: Receiver<Frame>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TestPattern {
+    fn start(fps: u32, points: bool) -> Self {
+        let (width, height, scale) = if points { (1512u32, 982u32, 1u32) } else { (3024, 1964, 2) };
+        let (tx, frames) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        log::info!("sending a {width}x{height} test pattern instead of the screen");
+        thread::spawn(move || {
+            let page = deskbridge_video::testing::desktop_page(width, height * 3, scale);
+            let travel = f64::from(height * 2);
+            let start = Instant::now();
+            let period = 1_000_000_000 / u128::from(fps.max(1));
+            let (mut last_top, mut frame_no) = (u32::MAX, 0u32);
+            while !stopped.load(Ordering::Acquire) {
+                frame_no = frame_no.wrapping_add(1);
+                let into_period = start.elapsed().as_nanos() % period;
+                thread::sleep(Duration::from_nanos((period - into_period) as u64));
+                let t = start.elapsed().as_secs_f64() % 8.0;
+                let (top, animate) = match t {
+                    t if t < 2.0 => ((t / 2.0 * travel) as u32, false),
+                    t if t < 3.0 => (travel as u32, false),
+                    t if t < 5.0 => (((5.0 - t) / 2.0 * travel) as u32, false),
+                    t if t < 6.0 => (0, false),
+                    t if t < 7.5 => (0, true),
+                    _ => (0, false),
+                };
+                if top == last_top && !animate {
+                    continue;
+                }
+                last_top = top;
+                let rows = (top * width * 4) as usize..((top + height) * width * 4) as usize;
+                let mut raw = page[rows].to_vec();
+                if animate {
+                    let side = 128 * scale;
+                    for y in 0..side {
+                        for x in 0..side {
+                            let i = (((200 * scale + y) * width + 900 * scale + x) * 4) as usize;
+                            let v = (x * 7 + y * 13).wrapping_add(frame_no.wrapping_mul(29)) as u8;
+                            raw[i..i + 3].copy_from_slice(&[v, v.wrapping_mul(3), 255 - v]);
+                        }
+                    }
+                }
+                // Waits while the host is busy: like screen capture, the
+                // newest frame always arrives.
+                if tx.send(Frame::new(width, height, raw)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { frames, stop }
+    }
+}
+
+fn start_capture(monitor: &Monitor, fps: u32, size: OutputSize, pool: &FrameBufferPool) -> Result<Capture> {
     let options = VideoRecorderOptions::default()
         .fps(fps)
         // The viewer shows its own (local) pointer, which never lags.
@@ -580,7 +697,7 @@ fn start_capture(
         .video_recorder_with_options(options)
         .context("cannot start screen capture (on macOS, allow Screen Recording for your terminal app)")?;
     recorder.start().context("cannot start screen capture")?;
-    Ok((recorder, frames))
+    Ok(Capture::Screen(recorder, frames))
 }
 
 /// The capture size for a viewer window of `viewport` pixels showing a
@@ -604,25 +721,28 @@ fn wanted_size(current: OutputSize, viewport: (u32, u32), points: (u32, u32)) ->
 struct Stats {
     since: Instant,
     frames: u32,
+    video_frames: u32,
     bytes: usize,
     encode_time: Duration,
 }
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), frames: 0, bytes: 0, encode_time: Duration::ZERO }
+        Self { since: Instant::now(), frames: 0, video_frames: 0, bytes: 0, encode_time: Duration::ZERO }
     }
 
-    fn record(&mut self, bytes: usize, encode_time: Duration) {
+    fn record(&mut self, bytes: usize, video: bool, encode_time: Duration) {
         self.frames += 1;
+        self.video_frames += u32::from(video);
         self.bytes += bytes;
         self.encode_time += encode_time;
         let elapsed = self.since.elapsed();
         if elapsed >= Duration::from_secs(5) {
             let secs = elapsed.as_secs_f64();
             log::info!(
-                "{:.1} updates/s, {:.1} Mbit/s, {:.1} ms to encode and send each",
+                "{:.1} updates/s ({} as video), {:.1} Mbit/s, {:.1} ms to encode and send each",
                 f64::from(self.frames) / secs,
+                self.video_frames,
                 self.bytes as f64 * 8.0 / secs / 1e6,
                 self.encode_time.as_secs_f64() * 1e3 / f64::from(self.frames),
             );

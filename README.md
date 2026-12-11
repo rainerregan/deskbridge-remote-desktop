@@ -18,7 +18,7 @@ move in either direction. It's written in Rust and has two programs:
  │ deskbridge-viewer   │ ◀── screen ────── │ deskbridge-host           │
  │  window + scaling   │ ◀── sound ─────── │  ScreenCaptureKit capture │
  │  speakers           │ ── mouse/keys ──▶ │  CGEvent input            │
- │                     │ ◀─ clipboard ──▶  │                           │
+ │  H.264 decoding     │ ◀─ clipboard ──▶  │  VideoToolbox H.264       │
  │                     │ ◀─── files ───▶   │                           │
  └────────────────────┘                   └──────────────────────────┘
 ```
@@ -206,9 +206,11 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 
 | Situation | Host flag |
 |---|---|
-| Default: crisp for typing, light for video and scrolling | `--codec auto` |
+| Default: crisp for typing, H.264 video for scrolling and animation | `--codec auto` |
+| Sharper motion on a cable or fast Wi-Fi | `--bitrate 80` (Mbit/s; default 53 for a Retina screen, 13 at point size) |
+| Slow Wi-Fi | `--bitrate 15`, and maybe `--resolution points` |
 | Wired gigabit, want every frame pixel-perfect | `--codec lossless` |
-| Slow Wi-Fi | `--codec jpeg --quality 60` |
+| No video: JPEG for big changes, as before 0.3 | `--codec jpeg --quality 60` |
 | Less CPU and bandwidth, motion a bit less smooth | `--fps 30` (default 60) |
 | Always send every Retina pixel, whatever the window size | `--resolution native` |
 | Always send the point size (a quarter of the pixels), e.g. on slow Wi-Fi | `--resolution points` |
@@ -219,9 +221,16 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 | No file transfer | `--no-files` on either side |
 | Watch only (no mouse or keyboard) | `--view-only` on either side; add `--no-clipboard --no-files` to share nothing back |
 
-`auto` sends small changes losslessly. When a big part of the screen changes
-(scrolling, video) it sends JPEG, then resends those areas losslessly once
-they've been still for 0.3 s, so text sharpens again.
+`auto` sends small changes, like typing, losslessly. When a big part of the
+screen changes (scrolling, dragging a window) or the same area keeps changing
+(a video, an animation), it sends H.264 video made by the Mac's hardware
+encoder, which the PC decodes on its graphics card. Only the 16×16 blocks
+that changed are taken from the video, and they're resent losslessly once
+they've been still for 0.3 s, so text sharpens again. In a test scroll of a
+Retina-sized page, video frames averaged about 50 KB where JPEG took about
+690 KB. A viewer that can't decode video (one running on macOS or Linux, or
+on a Windows edition without H.264) gets JPEG instead, and the host's log
+says so.
 
 On a Retina Mac the default, `--resolution auto`, follows the viewer window:
 while the window shows the Mac's screen bigger than its point size (say a
@@ -286,8 +295,18 @@ For the lowest latency, use a cable on at least one side, or keep both on
   are sent, with runs of neighbouring tiles merged into rectangles. Single-colour
   areas cost 3 bytes; the rest is LZ4-compressed RGB or JPEG. Encoding runs in
   parallel with `rayon`.
+- **Video:** once the viewer says it can decode H.264, big or repeating
+  changes go out as one H.264 frame of the whole screen, with a list of the
+  16×16 blocks that changed. The Mac encodes with VideoToolbox in its
+  low-latency mode (no frame reordering, so every frame leaves at once); a
+  host on Windows uses Media Foundation's encoder. The viewer decodes every
+  frame with Media Foundation, on the graphics card through DXVA when it can,
+  and copies only the listed blocks into its screen, converting BT.709 YUV to
+  RGB in parallel. If a frame fails to decode, the viewer asks for a full
+  refresh and the host starts the video again from a keyframe. If the encoder
+  fails, the host carries on with JPEG.
 - **Flow control:** the viewer acks each update and the host stays at most two
-  updates ahead. On a slow link you get fewer but fresh frames, not lag.
+  captures ahead. On a slow link you get fewer but fresh frames, not lag.
 - **Input:** the viewer sends physical keys as USB HID codes (layout
   independent) and the pointer as a fraction of the screen. The host maps
   them to macOS key codes and posts them with `enigo` (CGEvent), including
@@ -332,8 +351,9 @@ For the lowest latency, use a cable on at least one side, or keep both on
 | `protocol/` | Messages, framing, key exchange and encryption, HID key codes |
 | `clipboard/` | Clipboard sync shared by host and viewer |
 | `files/` | File transfer shared by host and viewer |
+| `video/` | H.264 encoding and decoding (VideoToolbox, Media Foundation), colour conversion, the test page |
 | `host/src/main.rs` | Listener, authentication, capture/send loop |
-| `host/src/encode.rs` | Tile diffing and encoding |
+| `host/src/encode.rs` | Tile diffing; choosing lossless, video or JPEG; encoding |
 | `host/src/input.rs`, `keymap.rs` | Replaying mouse and keyboard |
 | `host/src/audio.rs` | Sound capture (ScreenCaptureKit, WASAPI loopback) |
 | `viewer/src/main.rs` | Connecting, reconnecting, network threads, `--snapshot`, `--send` and `--fetch` |
@@ -341,7 +361,7 @@ For the lowest latency, use a cable on at least one side, or keep both on
 | `viewer/src/audio.rs` | Sound playback and its buffer |
 | `viewer/src/transfer.rs` | File transfer progress in the title bar |
 | `viewer/src/app.rs` | Window, scaling, input capture |
-| `viewer/src/screen.rs` | Decoding updates into the screen buffer |
+| `viewer/src/screen.rs` | Decoding updates and video into the screen buffer |
 
 ## Testing without the Mac
 
@@ -360,6 +380,13 @@ When both programs run on one PC, start one of them with `--no-audio` before
 opening the viewer window. Otherwise the viewer plays the captured sound back
 into the speakers the host is recording, and it echoes louder and louder.
 
+To test video without moving anything, add `--test-pattern` to the host: it
+sends a Retina-sized page that scrolls down and up, then animates a box,
+every 8 seconds. Give the viewer `--snapshot shot.png --snapshot-updates 300`
+and it logs each update it receives, `video` or lossless rects.
+`cargo test --release -p deskbridge-video bench -- --ignored --nocapture`
+times encoding and decoding a scroll on Windows.
+
 `--send` and `--fetch` test file transfer the same way. With the host on
 Windows, `--fetch` brings over what's copied in Explorer. Measured with both
 programs on one PC: 210 MB went each way in about 0.6 s, and a 2.1 GB file
@@ -375,8 +402,8 @@ badge at the top shows the latest result. `cargo test -p deskbridge-viewer
 Push a tag that starts with `v`:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 GitHub Actions then builds both programs on a Mac (one file for Apple
@@ -393,10 +420,13 @@ zips as a release. The steps are in `.github/workflows/release.yml`.
 | You can see the Mac but not control it | Grant Accessibility to Terminal, then reconnect |
 | Paste doesn't bring over what you copied | Copy it again after connecting; check both terminals for `clipboard:` lines; make sure neither side runs with `--no-clipboard` |
 | No sound | The viewer must log `playing the host's sound on …` and the host `capturing the Mac's sound`. If the host logs `sound is off`, check macOS is 13 or newer and Screen & System Audio Recording is granted. Make sure neither side runs with `--no-audio`, and check the PC's volume and output device |
-| Sound crackles or drops out | Usually Wi-Fi congestion: the buffer grows by itself after each dropout. A wired connection or `--codec jpeg --quality 60` leaves more room for it |
+| Sound crackles or drops out | Usually Wi-Fi congestion: the buffer grows by itself after each dropout. A wired connection or a lower `--bitrate` leaves more room for it |
+| Scrolling looks blocky or smeared | Moving areas are video and sharpen 0.3 s after they stop. For sharper motion raise `--bitrate` (say 80 on a cable); if motion stutters on Wi-Fi, lower it (say 15) |
+| The host logs `the viewer cannot decode video` | The viewer found no H.264 decoder. On Windows N editions, install the Media Feature Pack. Everything else works; moving content comes as JPEG |
+| The host logs `no video` or `video stopped` | The Mac's video encoder refused to start or failed. The host carries on with JPEG; the message says why |
 | `no files are copied on the Mac` after Ctrl+Alt+D | Select the files in Finder and press Ctrl+C in the viewer (⌘C) first. Copied text doesn't count |
 | `Sending stopped: … Operation not permitted` (or receiving) | macOS blocked Terminal from that folder. Allow it under System Settings → Privacy & Security → Files and Folders, or start the host with `--save-to` another folder |
-| `host speaks protocol 6, viewer speaks 5` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
+| `host speaks protocol 7, viewer speaks 6` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
 | `Reconnecting to … (no answer for 10 s)` | The Mac stopped answering: usually it went to sleep (lid closed, or on battery) or its Wi-Fi dropped. Open the lid, plug it in, and the viewer carries on by itself. The host's log says `the viewer went silent` if it was the PC's side instead |
 | Win+←/→ moves Windows windows instead of switching Mac desktops | Click inside the viewer window first so it's in front, and check you didn't start it with `--local-win-key`. The viewer's terminal should say `while this window is in front, the Windows key and its shortcuts go to the host` when it starts |
 | Win+←/→ does nothing at all | Look at the viewer's terminal. If it says `Win+ArrowRight went to the host as Control+ArrowRight`, the keys reached the Mac: check that you have more than one desktop (Mission Control, + at the top) and that the shortcuts are on under System Settings → Keyboard → Keyboard Shortcuts → Mission Control. If it says nothing, the PC kept the keys |

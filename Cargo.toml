@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["protocol", "host", "viewer", "clipboard", "files"]
+members = ["protocol", "host", "viewer", "clipboard", "files", "video"]
 
 [profile.release]
 opt-level = 3

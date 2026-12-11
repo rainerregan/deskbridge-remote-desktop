@@ -3,7 +3,8 @@
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
-use deskbridge_protocol::{Encoding, FrameUpdate, Rect};
+use deskbridge_protocol::{Encoding, FrameUpdate, Rect, Region, TILE_SIZE, VideoFrame};
+use deskbridge_video::{Picture, h264, nv12_row_to_xrgb};
 use rayon::prelude::*;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -112,6 +113,111 @@ fn pack(rgb: &[u8; 3]) -> u32 {
     (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
 }
 
+/// Decodes the host's H.264 video. One per connection: each host session
+/// starts a fresh stream.
+pub struct Video {
+    decoder: Option<deskbridge_video::Decoder>,
+    /// After a decoding error, frames are skipped until the next keyframe.
+    waiting_for_keyframe: bool,
+}
+
+impl Video {
+    /// Start the system's decoder, if it has one.
+    pub fn start() -> Self {
+        let decoder = deskbridge_video::Decoder::new()
+            .map_err(|e| log::info!("no video decoding here, the host will send JPEG instead: {e:#}"))
+            .ok();
+        if let Some(d) = &decoder {
+            log::debug!("video decoding with {}", d.name());
+        }
+        Self { decoder, waiting_for_keyframe: false }
+    }
+
+    pub fn supported(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    /// Decode a video frame and copy its regions to the screen. Returns
+    /// false if that failed, in which case the caller should ask for a full
+    /// frame (and, if [`Self::supported`] turned false, say so).
+    pub fn apply(&mut self, screen: &Mutex<Screen>, frame: &VideoFrame) -> bool {
+        match self.try_apply(screen, frame) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("dropping a video frame: {e:#}");
+                // Start over: the host resends every pixel, then video from a keyframe.
+                self.decoder = deskbridge_video::Decoder::new().ok();
+                self.waiting_for_keyframe = true;
+                false
+            }
+        }
+    }
+
+    fn try_apply(&mut self, screen: &Mutex<Screen>, frame: &VideoFrame) -> Result<()> {
+        let decoder = self.decoder.as_mut().context("this viewer cannot decode video")?;
+        for r in &frame.regions {
+            ensure!(
+                r.w > 0
+                    && r.h > 0
+                    && u64::from(r.x) + u64::from(r.w) <= u64::from(frame.width)
+                    && u64::from(r.y) + u64::from(r.h) <= u64::from(frame.height),
+                "region {}x{} at {},{} is outside the {}x{} screen",
+                r.w,
+                r.h,
+                r.x,
+                r.y,
+                frame.width,
+                frame.height
+            );
+        }
+        if self.waiting_for_keyframe {
+            if !h264::is_keyframe(&frame.h264) {
+                return Ok(()); // the full frame already asked for covers it
+            }
+            self.waiting_for_keyframe = false;
+        }
+        let mut copied = Ok(());
+        let shown = decoder.decode(&frame.h264, |picture| copied = copy_regions(screen, frame, picture))?;
+        ensure!(shown, "the decoder kept the frame back");
+        copied
+    }
+}
+
+/// Copy the regions of a decoded picture to the screen, one band of tile
+/// rows per thread.
+fn copy_regions(screen: &Mutex<Screen>, frame: &VideoFrame, picture: &Picture<'_>) -> Result<()> {
+    ensure!(
+        picture.width >= frame.width && picture.height >= frame.height,
+        "the decoded picture is {}x{}, smaller than the {}x{} screen",
+        picture.width,
+        picture.height,
+        frame.width,
+        frame.height
+    );
+    let mut screen = screen.lock().unwrap();
+    ensure!(
+        (screen.width, screen.height) == (frame.width, frame.height),
+        "video for a {}x{} screen arrived while showing {}x{}",
+        frame.width,
+        frame.height,
+        screen.width,
+        screen.height
+    );
+    let width = screen.width as usize;
+    let band = TILE_SIZE as usize;
+    screen.pixels.par_chunks_mut(width * band).enumerate().for_each(|(i, rows)| {
+        let (top, bottom) = (i * band, i * band + rows.len() / width);
+        for &Region { x, y, w, h } in &frame.regions {
+            for row in (y as usize).max(top)..((y + h) as usize).min(bottom) {
+                let line = &mut rows[(row - top) * width + x as usize..][..w as usize];
+                nv12_row_to_xrgb(picture, row, x as usize, line);
+            }
+        }
+    });
+    screen.generation += 1;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +259,56 @@ mod tests {
             rects: vec![Rect { x: 3, y: 0, w: 2, h: 1, encoding: Encoding::Solid, data: vec![0; 3] }],
         };
         assert!(!apply_update(&Mutex::new(Screen::new()), &update));
+    }
+
+    /// Video changes only its regions; the rest keeps its lossless pixels.
+    #[test]
+    #[cfg(windows)]
+    fn video_shows_only_its_regions() {
+        use deskbridge_video::{Encoder, Settings};
+        let (w, h) = (256u32, 192u32);
+        let screen = Mutex::new(Screen::new());
+        // What a host sends first: every pixel, losslessly.
+        let grey = [90u8, 90, 90];
+        let first = FrameUpdate {
+            seq: 1,
+            width: w,
+            height: h,
+            rects: vec![Rect { x: 0, y: 0, w, h, encoding: Encoding::Solid, data: grey.to_vec() }],
+        };
+        assert!(apply_update(&screen, &first));
+
+        let mut encoder = Encoder::new(w, h, Settings { fps: 60, bitrate: 10_000_000 }).unwrap();
+        let mut video = Video::start();
+        assert!(video.supported());
+        let orange = [255u8, 128, 0, 255].repeat((w * h) as usize);
+        let h264 = encoder.encode(&orange, true).unwrap().unwrap();
+        let region = Region { x: 64, y: 64, w: 128, h: 64 };
+        let frame = VideoFrame { seq: 2, width: w, height: h, h264, regions: vec![region] };
+        assert!(video.apply(&screen, &frame));
+
+        let s = screen.lock().unwrap();
+        let at = |x: u32, y: u32| s.pixels[(y * w + x) as usize];
+        assert_eq!(at(10, 10), pack(&grey), "outside the region stays as it was");
+        assert_eq!(at(63, 100), pack(&grey));
+        let [r, g, b] = [(at(100, 100) >> 16) & 255, (at(100, 100) >> 8) & 255, at(100, 100) & 255];
+        assert!(r > 245 && (118..=138).contains(&g) && b < 10, "inside shows the video: {r},{g},{b}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_bad_video_frame_asks_for_everything_and_waits_for_a_keyframe() {
+        let screen = Mutex::new(Screen::new());
+        let mut video = Video::start();
+        let garbage = VideoFrame { seq: 1, width: 64, height: 64, h264: vec![0, 0, 1, 0x41, 1, 2, 3], regions: vec![] };
+        assert!(!video.apply(&screen, &garbage));
+        assert!(video.supported(), "the decoder was started again");
+        // A frame that isn't a keyframe is skipped quietly until one comes.
+        assert!(video.apply(&screen, &garbage));
+        let outside = VideoFrame {
+            regions: vec![Region { x: 60, y: 0, w: 8, h: 8 }],
+            ..garbage
+        };
+        assert!(!video.apply(&screen, &outside), "regions outside the screen are refused");
     }
 }
