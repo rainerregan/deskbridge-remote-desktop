@@ -1,0 +1,54 @@
+[package]
+name = "deskbridge-host"
+version = "0.1.0"
+edition = "2024"
+description = "Shares this machine's screen and accepts mouse/keyboard input from a DeskBridge viewer"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+deskbridge-clipboard = { version = "0.1.0", path = "../clipboard" }
+deskbridge-files = { version = "0.1.0", path = "../files" }
+deskbridge-protocol = { version = "0.1.0", path = "../protocol" }
+enigo = "0.6.1"
+env_logger = "0.11.13"
+jpeg-encoder = "0.7.1"
+log = "0.4.35"
+lz4_flex = "0.14.2"
+rand = "0.10.5"
+rayon = "1.12.0"
+xcap = "0.10.0"
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Sound capture through ScreenCaptureKit.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2 = "0.6.4"
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-audio-types",
+    "CMBase",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+    "SCShareableContent",
+    "SCStream",
+] }

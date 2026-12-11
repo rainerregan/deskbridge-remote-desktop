@@ -1,0 +1,23 @@
+[package]
+name = "deskbridge-viewer"
+version = "0.1.0"
+edition = "2024"
+description = "Shows a DeskBridge host's screen in a window and forwards your mouse and keyboard"
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = "1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+cpal = "0.18.2"
+deskbridge-clipboard = { version = "0.1.0", path = "../clipboard" }
+deskbridge-files = { version = "0.1.0", path = "../files" }
+deskbridge-protocol = { version = "0.1.0", path = "../protocol" }
+env_logger = "0.11.13"
+fast_image_resize = "6.2.0"
+log = "0.4.35"
+lz4_flex = "0.14.2"
+png = "0.18.1"
+rayon = "1.12.0"
+softbuffer = "0.4.8"
+winit = "0.30.13"
+zune-jpeg = "0.5.15"

@@ -1,0 +1,324 @@
+# DeskBridge
+
+See and control your Mac from your Windows PC over the local network, in an
+ordinary window you can drag to any monitor, resize or make fullscreen. The
+Mac's sound plays on the PC, the clipboard is shared both ways, and files
+move in either direction. It's written in Rust and has two programs:
+
+| Program | Runs on | What it does |
+|---|---|---|
+| `deskbridge-host` | the **Mac** (also works on Windows) | Captures one display, sends the parts that changed, replays your mouse and keyboard |
+| `deskbridge-viewer` | the **PC** (also builds on macOS/Linux) | Shows the host screen in a window and sends your mouse and keyboard |
+
+```
+  PC (you sit here)                           Mac (being controlled)
+ ┌────────────────────┐   TCP port 5960   ┌──────────────────────────┐
+ │ deskbridge-viewer   │ ◀── screen ────── │ deskbridge-host           │
+ │  window + scaling   │ ◀── sound ─────── │  ScreenCaptureKit capture │
+ │  speakers           │ ── mouse/keys ──▶ │  CGEvent input            │
+ │                     │ ◀─ clipboard ──▶  │                           │
+ │                     │ ◀─── files ───▶   │                           │
+ └────────────────────┘                   └──────────────────────────┘
+```
+
+## Set up the Mac (host)
+
+1. Install the build tools, then Rust:
+
+   ```bash
+   xcode-select --install
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+2. Get this project onto the Mac and build the host:
+
+   ```bash
+   git clone https://github.com/rainerregan/mac-remote-desktop.git
+   cd mac-remote-desktop
+   cargo build --release -p deskbridge-host
+   ```
+
+3. Run it with a password you choose:
+
+   ```bash
+   DESKBRIDGE_PASSWORD='pick-a-password' ./target/release/deskbridge-host
+   ```
+
+   It prints the Mac's address, for example `192.168.1.23:5960`. Leave out
+   the password and it prints a random one each time it starts.
+
+4. Give the permissions macOS asks for. Both go to **Terminal** (or whichever
+   terminal app runs the host):
+   - **Screen & System Audio Recording**, under System Settings → Privacy &
+     Security. Quit and reopen Terminal afterwards. Without it the viewer
+     stays black and silent.
+   - **Accessibility**, same place. Without it you can see the Mac but not
+     control it, and the host logs `viewer input is disabled`. Reconnect the
+     viewer after granting it.
+   - If the macOS firewall asks whether `deskbridge-host` may accept incoming
+     connections, click **Allow**.
+   - If macOS asks whether Terminal may paste from other apps, click
+     **Allow**. Otherwise text you copy on the Mac can't reach the PC.
+   - The first time files go to or from your Downloads, Documents or Desktop
+     folder, macOS asks whether Terminal may access it. Click **Allow**; you
+     can do that through the viewer.
+
+## Set up the PC (viewer)
+
+1. Install Rust with the installer from [rustup.rs](https://rustup.rs). On
+   Windows it also offers to install the Visual Studio build tools Rust needs.
+
+2. Get this project and build the viewer:
+
+   ```powershell
+   git clone https://github.com/rainerregan/mac-remote-desktop.git
+   cd mac-remote-desktop
+   cargo build --release -p deskbridge-viewer
+   ```
+
+3. Run it with the address the host printed:
+
+   ```powershell
+   .\target\release\deskbridge-viewer.exe 192.168.1.23 --password pick-a-password
+   ```
+
+Instead of the IP you can usually use the Mac's name with `.local`, e.g.
+`.\target\release\deskbridge-viewer.exe Your-MacBook.local`. Set
+`$env:DESKBRIDGE_PASSWORD` once and you can leave out `--password`.
+
+## Using it
+
+- The window opens at the Mac's size (shrunk to fit if needed). Resize it
+  freely; the image scales and keeps its aspect ratio.
+- **Ctrl+Alt+Enter** toggles fullscreen on whichever monitor the window is on.
+- **Keyboard:** with a Mac host, PC **Ctrl acts as ⌘ Command** (so Ctrl+C,
+  Ctrl+V, Ctrl+Tab do what you expect), the **Windows key acts as Control**,
+  and **Alt is ⌥ Option**. Use `--no-swap-ctrl-cmd` to keep Ctrl as Control.
+- Windows keeps some shortcuts for itself (Win+L, Ctrl+Alt+Del, Alt+Tab), so
+  those never reach the Mac.
+- The title bar shows the frame rate and bandwidth.
+- Leaving the window releases any keys or buttons still held on the Mac.
+
+### Clipboard
+
+While a viewer is connected, anything you copy on either machine can be
+pasted on the other: copy on the PC with Ctrl+C, paste on the Mac with Ctrl+V
+in the viewer window (that's ⌘V, thanks to the key swap), and the other way
+round.
+
+- **Text and images** are shared. Formatting (rich text, HTML) arrives as plain
+  text. Files and folders aren't shared.
+- Only what you copy **during the session** is shared. What was on each
+  clipboard when you connected stays where it was.
+- Text over 32 MB and images over about 5000×5000 pixels are skipped.
+- Both terminals log each transfer, e.g. `clipboard: sending text (42 characters)`.
+  The contents themselves are never logged.
+- `--no-clipboard` on either side turns it off.
+
+### Sound
+
+Everything the Mac plays comes out of the PC's speakers or headphones.
+
+- It plays on the PC's default output device at the moment the viewer
+  starts. To switch, pick another device in Windows, then reconnect.
+- The Mac needs macOS 13 (Ventura) or newer, and the same Screen & System
+  Audio Recording permission the screen uses.
+- The Mac keeps playing its own sound as well.
+- The viewer buffers 60 ms of sound to start with. Each time sound arrives
+  late (busy Wi-Fi, a big screen update) the buffer grows by 20 ms, up to
+  300 ms, so dropouts don't repeat.
+- It's 48 kHz stereo, sent uncompressed: about 1.5 Mbit/s while sound plays,
+  small next to the screen.
+- The terminals log `capturing the Mac's sound` (host) and
+  `playing the host's sound on …` (viewer).
+- `--no-audio` on either side turns it off. With it on the host, the Mac's
+  sound isn't recorded at all.
+
+### Files
+
+- **PC to Mac:** drag files or folders from Explorer onto the viewer window
+  (the title says `Drop to send to …`). They go into the Mac's Downloads
+  folder.
+- **Mac to PC:** select files or folders in Finder and press Ctrl+C (that's
+  ⌘C), then press **Ctrl+Alt+D** in the viewer. They go into the PC's
+  Downloads folder.
+- The title bar shows the progress, then where the files were saved.
+  **Ctrl+Alt+X** cancels.
+- Folders arrive with everything in them, and files keep their dates. If a
+  name is taken, the new item gets " (1)" instead of replacing anything.
+- Files appear only once the whole transfer has arrived. Until then they
+  wait in a hidden `.deskbridge-partial-…` folder, which a cancelled or
+  broken transfer deletes.
+- Names Windows doesn't allow are adjusted: `a:b` arrives as `a_b`, `CON` as
+  `_CON`. Links inside folders and Finder's `.DS_Store` files are skipped.
+  Mac-only details such as permissions and tags aren't kept, so zip an app
+  before sending it.
+- Transfers are paced: at most 1 MB is in flight ahead of what the other
+  side has saved, so the screen, sound and typing stay responsive.
+- `--save-to FOLDER` on either side changes where arriving files go.
+  `--no-files` on either side turns file transfer off.
+- Without a window (from a script, say), the viewer can do one transfer and
+  exit. The host serves one viewer at a time, so close the window first:
+
+  ```powershell
+  .\target\release\deskbridge-viewer.exe 192.168.1.23 --send report.pdf Photos
+  .\target\release\deskbridge-viewer.exe 192.168.1.23 --fetch
+  ```
+
+## Tuning
+
+| Situation | Host flag |
+|---|---|
+| Default: crisp for typing, light for video and scrolling | `--codec auto` |
+| Wired gigabit, want every frame pixel-perfect | `--codec lossless` |
+| Slow Wi-Fi | `--codec jpeg --quality 60` |
+| Smoother motion (uses more CPU and bandwidth) | `--fps 60` |
+| Viewer window bigger than the Mac's screen, want Retina sharpness | `--native-resolution` |
+| Share an external monitor attached to the Mac | `--list-displays`, then `--display 1` |
+| Scrolling too fast or slow | `--scroll-speed 2` (default 3 on Mac) |
+| No clipboard sharing | `--no-clipboard` on either side |
+| No sound | `--no-audio` on either side |
+| No file transfer | `--no-files` on either side |
+| Watch only (no mouse or keyboard) | `--view-only` on either side; add `--no-clipboard --no-files` to share nothing back |
+
+`auto` sends small changes losslessly. When a big part of the screen changes
+(scrolling, video) it sends JPEG, then resends those areas losslessly once
+they've been still for 0.3 s, so text sharpens again.
+
+## Security: read this
+
+- **Everything is encrypted**: the screen, the sound, your keystrokes, the
+  clipboard, files, even the Mac's name. The password itself never crosses the network.
+- The password is checked with a PAKE (password-authenticated key exchange),
+  so someone recording your Wi-Fi can't take the recording away and guess
+  the password at leisure. Each guess needs a live connection, and the host
+  waits 2 seconds after every wrong one. A long password is still better than
+  a short one.
+- Both sides prove they know the password, so a fake "host" on your network
+  can't trick the viewer into sending it your keystrokes. The viewer says so
+  if this check fails.
+- Any message that is changed, replayed or dropped on the way breaks the
+  connection instead of being accepted.
+- Files only move when you start it at the PC: the viewer refuses files it
+  didn't ask for. Names from the other side are cleaned so they can't lead
+  outside the Downloads folder.
+- This is a hobby project and its security has not been reviewed by
+  anyone else. It's fine for your home or office network, but **don't forward
+  port 5960 to the internet**. To reach your Mac from outside, use a VPN such
+  as Tailscale or WireGuard and connect through that.
+- macOS shows its screen-recording indicator while a viewer is connected.
+- While a viewer is connected the host runs `caffeinate`, so the Mac's
+  display doesn't sleep or lock in the middle of a session.
+
+## Limitations
+
+- The Mac has to be awake, logged in and unlocked: macOS doesn't let apps
+  capture the login or lock screen. With the lid closed a MacBook sleeps
+  unless an external display, keyboard and power are connected.
+- One viewer at a time; a second one waits until the first disconnects.
+- Sound goes one way, Mac to PC: the PC's microphone isn't sent.
+- You can't drag files out of the window onto the PC. Copy them in Finder
+  and press Ctrl+Alt+D instead.
+- The PC's own pointer is shown, so the Mac's pointer shape (text cursor,
+  resize arrows) doesn't appear.
+
+## How it works
+
+- **Capture:** `xcap`'s video recorder, which uses ScreenCaptureKit on macOS
+  and DXGI on Windows. On Retina displays the Mac scales frames down to point
+  size, so there's a quarter of the data.
+- **Diffing:** each frame is split into 64×64 tiles. Only tiles that changed
+  are sent, with runs of neighbouring tiles merged into rectangles. Single-colour
+  areas cost 3 bytes; the rest is LZ4-compressed RGB or JPEG. Encoding runs in
+  parallel with `rayon`.
+- **Flow control:** the viewer acks each update and the host stays at most two
+  updates ahead. On a slow link you get fewer but fresh frames, not lag.
+- **Input:** the viewer sends physical keys as USB HID codes (layout
+  independent) and the pointer as a fraction of the screen. The host maps
+  them to macOS key codes and posts them with `enigo` (CGEvent), including
+  drag events and double-click counts.
+- **Clipboard:** each side polls the OS clipboard's change counter four times
+  a second (`changeCount` on macOS, `GetClipboardSequenceNumber` on Windows),
+  which costs nothing until something is copied. It then reads the contents
+  with `arboard` and sends them, with images LZ4-compressed. Whatever arrives
+  from the other side is remembered, so it isn't echoed straight back.
+- **Sound:** on macOS, ScreenCaptureKit records the system's sound (with a
+  tiny 2×2 video stream it requires alongside). On Windows, `cpal` uses
+  WASAPI loopback on the default output. The host sends it as 16-bit PCM as
+  soon as it's captured, without waiting for frame acks. The viewer plays it
+  with `cpal` through a buffer that nudges the playback speed by up to 0.5%
+  to stay at its target, which absorbs the two machines' clocks drifting
+  apart. The same resampler converts between sample rates.
+- **Files:** the viewer starts every transfer: it sends what was dropped,
+  or asks the host for the files on its clipboard (read with `arboard`).
+  Contents go in 128 KB chunks between the screen updates. The receiver
+  confirms what it has written, and the sender stays at most 1 MB ahead.
+  Paths travel as lists of names, cleaned on arrival.
+- **Encryption:** the two sides run SPAKE2 (on Curve25519) with the
+  password, which gives both the same fresh secret only if their passwords
+  match. They exchange HMAC-SHA256 proofs derived from it, then derive one
+  ChaCha20-Poly1305 key per direction. Every message is encrypted and
+  authenticated, with a message counter as the nonce. On a desktop PC,
+  packing and encrypting a typical 300 KiB update takes about 0.3 ms, and a
+  full 3440×1440 screen about 3 ms.
+- **Wire format:** length-prefixed `postcard` messages over TCP, defined in
+  `protocol/src/lib.rs`. The handshake is in the clear; everything after it
+  is encrypted (`protocol/src/secure.rs`).
+
+| Path | Contents |
+|---|---|
+| `protocol/` | Messages, framing, key exchange and encryption, HID key codes |
+| `clipboard/` | Clipboard sync shared by host and viewer |
+| `files/` | File transfer shared by host and viewer |
+| `host/src/main.rs` | Listener, authentication, capture/send loop |
+| `host/src/encode.rs` | Tile diffing and encoding |
+| `host/src/input.rs`, `keymap.rs` | Replaying mouse and keyboard |
+| `host/src/audio.rs` | Sound capture (ScreenCaptureKit, WASAPI loopback) |
+| `viewer/src/main.rs` | Connecting, network threads, `--snapshot`, `--send` and `--fetch` |
+| `viewer/src/audio.rs` | Sound playback and its buffer |
+| `viewer/src/transfer.rs` | File transfer progress in the title bar |
+| `viewer/src/app.rs` | Window, scaling, input capture |
+| `viewer/src/screen.rs` | Decoding updates into the screen buffer |
+
+## Testing without the Mac
+
+The host also runs on Windows, so you can test both programs on one PC:
+
+```powershell
+cargo run --release -p deskbridge-host -- --bind 127.0.0.1 --password test --view-only
+cargo run --release -p deskbridge-viewer -- 127.0.0.1 --password test --snapshot shot.png
+```
+
+`--snapshot` saves the host screen to a PNG without opening a window, then
+reports the sound that arrived, e.g. `Sound: 1.53 s received at 48000 Hz,
+peak level 25%`. It doesn't play it.
+
+When both programs run on one PC, start one of them with `--no-audio` before
+opening the viewer window. Otherwise the viewer plays the captured sound back
+into the speakers the host is recording, and it echoes louder and louder.
+
+`--send` and `--fetch` test file transfer the same way. With the host on
+Windows, `--fetch` brings over what's copied in Explorer. Measured with both
+programs on one PC: 210 MB went each way in about 0.6 s, and a 2.1 GB file
+in 13 s. Over a network the link sets the pace.
+
+`cargo test --workspace` runs the unit tests. `cargo test -p deskbridge-viewer
+-- --ignored` also plays a moment of silence through the real output device.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `cannot reach the host` | Check the IP, check that the host is running, and allow it through the Mac firewall |
+| `wrong password` | The password is case-sensitive; random ones change every time the host starts |
+| Black window | Grant Screen Recording to Terminal and reopen Terminal |
+| You can see the Mac but not control it | Grant Accessibility to Terminal, then reconnect |
+| Paste doesn't bring over what you copied | Copy it again after connecting; check both terminals for `clipboard:` lines; make sure neither side runs with `--no-clipboard` |
+| No sound | The viewer must log `playing the host's sound on …` and the host `capturing the Mac's sound`. If the host logs `sound is off`, check macOS is 13 or newer and Screen & System Audio Recording is granted. Make sure neither side runs with `--no-audio`, and check the PC's volume and output device |
+| Sound crackles or drops out | Usually Wi-Fi congestion: the buffer grows by itself after each dropout. A wired connection or `--codec jpeg --quality 60` leaves more room for it |
+| `no files are copied on the Mac` after Ctrl+Alt+D | Select the files in Finder and press Ctrl+C in the viewer (⌘C) first. Copied text doesn't count |
+| `Sending stopped: … Operation not permitted` (or receiving) | macOS blocked Terminal from that folder. Allow it under System Settings → Privacy & Security → Files and Folders, or start the host with `--save-to` another folder |
+| `host speaks protocol 5, viewer speaks 4` (or the other way round) | Rebuild both programs from the same version of this folder |
+| `the host could not prove it knows the password` | Something on your network answered in place of your Mac. Check the address; don't continue on that network until you know why |
+| `a message failed its integrity check` | The connection was corrupted or tampered with on the way. Reconnect; if it keeps happening, check your network |
+| Windows build fails with `LNK1104: cannot open file` | The folder path is too long for the MSVC linker: build from a shorter path or set `CARGO_TARGET_DIR=C:\t` |

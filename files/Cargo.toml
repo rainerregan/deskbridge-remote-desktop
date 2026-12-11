@@ -1,0 +1,10 @@
+[package]
+name = "deskbridge-files"
+version = "0.1.0"
+edition = "2024"
+description = "File transfer used by the DeskBridge host and viewer"
+
+[dependencies]
+deskbridge-protocol = { version = "0.1.0", path = "../protocol" }
+dirs = "7.0.0"
+log = "0.4.35"
