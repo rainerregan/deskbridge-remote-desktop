@@ -23,31 +23,39 @@ move in either direction. It's written in Rust and has two programs:
 
 ## Set up the Mac (host)
 
-1. Install the build tools, then Rust:
+1. Get the host. The quickest way is the ready-built one from the
+   [latest release](https://github.com/rainerregan/mac-remote-desktop/releases/latest),
+   downloaded in Terminal. (After a browser download, macOS blocks the
+   unsigned program.)
+
+   ```bash
+   curl -LO https://github.com/rainerregan/mac-remote-desktop/releases/latest/download/deskbridge-macos.zip
+   unzip deskbridge-macos.zip
+   cd deskbridge-macos
+   ```
+
+   To build it yourself instead, install the build tools and Rust, then
+   build the source:
 
    ```bash
    xcode-select --install
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   ```
-
-2. Get this project onto the Mac and build the host:
-
-   ```bash
    git clone https://github.com/rainerregan/mac-remote-desktop.git
    cd mac-remote-desktop
    cargo build --release -p deskbridge-host
+   cd target/release
    ```
 
-3. Run it with a password you choose:
+2. Run it with a password you choose:
 
    ```bash
-   DESKBRIDGE_PASSWORD='pick-a-password' ./target/release/deskbridge-host
+   DESKBRIDGE_PASSWORD='pick-a-password' ./deskbridge-host
    ```
 
    It prints the Mac's address, for example `192.168.1.23:5960`. Leave out
    the password and it prints a random one each time it starts.
 
-4. Give the permissions macOS asks for. Both go to **Terminal** (or whichever
+3. Give the permissions macOS asks for. Both go to **Terminal** (or whichever
    terminal app runs the host):
    - **Screen & System Audio Recording**, under System Settings → Privacy &
      Security. Quit and reopen Terminal afterwards. Without it the viewer
@@ -65,26 +73,34 @@ move in either direction. It's written in Rust and has two programs:
 
 ## Set up the PC (viewer)
 
-1. Install Rust with the installer from [rustup.rs](https://rustup.rs). On
-   Windows it also offers to install the Visual Studio build tools Rust needs.
+1. Get the viewer: download `deskbridge-windows.zip` from the
+   [latest release](https://github.com/rainerregan/mac-remote-desktop/releases/latest)
+   and unzip it. Use the same release on the Mac and the PC.
 
-2. Get this project and build the viewer:
+   To build it yourself instead, install Rust with the installer from
+   [rustup.rs](https://rustup.rs) (on Windows it also offers the Visual
+   Studio build tools Rust needs), then build the source:
 
    ```powershell
    git clone https://github.com/rainerregan/mac-remote-desktop.git
    cd mac-remote-desktop
    cargo build --release -p deskbridge-viewer
+   cd target\release
    ```
 
-3. Run it with the address the host printed:
+2. In PowerShell, in the folder with `deskbridge-viewer.exe`, run it with
+   the address the host printed:
 
    ```powershell
-   .\target\release\deskbridge-viewer.exe 192.168.1.23 --password pick-a-password
+   .\deskbridge-viewer.exe 192.168.1.23 --password pick-a-password
    ```
 
+   If Windows says it protected your PC, choose **More info**, then **Run
+   anyway**.
+
 Instead of the IP you can usually use the Mac's name with `.local`, e.g.
-`.\target\release\deskbridge-viewer.exe Your-MacBook.local`. Set
-`$env:DESKBRIDGE_PASSWORD` once and you can leave out `--password`.
+`.\deskbridge-viewer.exe Your-MacBook.local`. Set `$env:DESKBRIDGE_PASSWORD`
+once and you can leave out `--password`.
 
 ## Using it
 
@@ -161,8 +177,8 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
   exit. The host serves one viewer at a time, so close the window first:
 
   ```powershell
-  .\target\release\deskbridge-viewer.exe 192.168.1.23 --send report.pdf Photos
-  .\target\release\deskbridge-viewer.exe 192.168.1.23 --fetch
+  .\deskbridge-viewer.exe 192.168.1.23 --send report.pdf Photos
+  .\deskbridge-viewer.exe 192.168.1.23 --fetch
   ```
 
 ## Tuning
@@ -304,6 +320,19 @@ in 13 s. Over a network the link sets the pace.
 
 `cargo test --workspace` runs the unit tests. `cargo test -p deskbridge-viewer
 -- --ignored` also plays a moment of silence through the real output device.
+
+## Making a release
+
+Push a tag that starts with `v`:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub Actions then builds both programs on a Mac (one file for Apple
+Silicon and Intel) and on Windows, runs the tests on both, and publishes the
+zips as a release. The steps are in `.github/workflows/release.yml`.
 
 ## Troubleshooting
 

@@ -1,0 +1,104 @@
+# Pushing a tag such as v0.2.0 builds DeskBridge on macOS and Windows,
+# runs the tests on both, and publishes a GitHub release with the programs.
+# The release stays a draft until every build has uploaded its zip.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create a draft release
+        run: |
+          cat > notes.md <<EOF
+          See and control your Mac from your Windows PC over your local network.
+
+          **Downloads**
+          - \`deskbridge-macos.zip\`: host and viewer for macOS 13 (Ventura) or newer, Apple Silicon and Intel. The host runs on the Mac.
+          - \`deskbridge-windows.zip\`: host and viewer for 64-bit Windows 10 and 11. The viewer runs on the PC.
+
+          Use the same release on both machines. The README in each zip explains the setup.
+
+          **On the Mac**, download in Terminal, so macOS doesn't block the unsigned program:
+
+              curl -LO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/deskbridge-macos.zip
+              unzip deskbridge-macos.zip
+              DESKBRIDGE_PASSWORD='pick-a-password' ./deskbridge-macos/deskbridge-host
+
+          Downloaded with a browser instead? Run \`xattr -dr com.apple.quarantine deskbridge-macos\` first.
+
+          **On the PC**, unzip and run \`deskbridge-viewer.exe\` from PowerShell with the address the host prints. If Windows says it protected your PC, choose More info, then Run anyway.
+
+          These programs were built by GitHub Actions from this tag's source. They aren't signed.
+          EOF
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "DeskBridge $GITHUB_REF_NAME" --notes-file notes.md
+
+  macos:
+    needs: draft
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build for Apple Silicon and Intel
+        run: |
+          cargo build --release --locked --workspace --target aarch64-apple-darwin
+          cargo build --release --locked --workspace --target x86_64-apple-darwin
+      - name: Package universal programs
+        run: |
+          mkdir deskbridge-macos
+          for bin in deskbridge-host deskbridge-viewer; do
+            lipo -create -output "deskbridge-macos/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+            codesign --force --sign - "deskbridge-macos/$bin"
+          done
+          cp README.md deskbridge-macos/
+          zip -r deskbridge-macos.zip deskbridge-macos
+      - name: Upload
+        run: gh release upload "$GITHUB_REF_NAME" deskbridge-macos.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+  windows:
+    needs: draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        run: cargo build --release --locked --workspace
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory deskbridge-windows | Out-Null
+          Copy-Item target/release/deskbridge-host.exe, target/release/deskbridge-viewer.exe, README.md deskbridge-windows/
+          Compress-Archive deskbridge-windows deskbridge-windows.zip
+      - name: Upload
+        shell: bash
+        run: gh release upload "$GITHUB_REF_NAME" deskbridge-windows.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
