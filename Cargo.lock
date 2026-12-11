@@ -844,7 +844,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "deskbridge-clipboard"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arboard",
  "deskbridge-protocol",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "deskbridge-files"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "deskbridge-protocol",
  "dirs",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "deskbridge-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "deskbridge-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chacha20poly1305",
  "hmac 0.13.0",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "deskbridge-viewer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
