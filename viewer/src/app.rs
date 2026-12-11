@@ -534,7 +534,16 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::TransferStatus => self.render_title(),
-            UserEvent::GrabbedKey { code, pressed } => self.on_key(code, pressed),
+            UserEvent::GrabbedKey { code, pressed } => {
+                // Say what went where, so a shortcut that does nothing can be
+                // told apart from one that never left this PC. Not on repeats.
+                let is_win = matches!(code, KeyCode::SuperLeft | KeyCode::SuperRight);
+                if pressed && !is_win && keymap::hid_usage(code).is_some_and(|usage| !self.held_keys.contains(&usage)) {
+                    let mac = if self.options.swap_ctrl_cmd { format!(" as Control+{code:?}") } else { String::new() };
+                    log::info!("Win+{code:?} went to the host{mac}");
+                }
+                self.on_key(code, pressed);
+            }
         }
     }
 

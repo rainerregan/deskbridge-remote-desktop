@@ -7,6 +7,11 @@
 //! takes them with a low-level keyboard hook. The hook runs on a thread of
 //! its own: Windows holds up every key press on the machine until the hook
 //! answers, and the window's thread is sometimes busy drawing.
+//!
+//! The viewer doesn't register for raw input (winit's device events). With
+//! it registered, Windows 11 stopped calling this hook whenever the viewer
+//! window was in front, which is exactly when it's needed, while it kept
+//! calling it for other windows.
 
 use std::collections::HashMap;
 
@@ -139,13 +144,20 @@ mod hook {
         }
     }
 
+    /// What enigo, and so a DeskBridge host, puts in `dwExtraInfo` of the
+    /// keys it injects (`enigo::EVENT_MARKER`).
+    const HOST_MARKER: usize = 100;
+
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
             let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            // Injected keys are left alone: with a host on this same PC, they
-            // would come straight back.
-            if key.flags & LLKHF_INJECTED == 0 && take(key, wparam as u32) {
+            // Keys a DeskBridge host on this same PC injected are left alone,
+            // or they would come straight back. Other injected keys count as
+            // typed: keyboard tools (PowerToys, AutoHotkey, a keyboard's own
+            // app) inject the keys they remap.
+            let from_host = key.flags & LLKHF_INJECTED != 0 && key.dwExtraInfo == HOST_MARKER;
+            if !from_host && take(key, wparam as u32) {
                 return 1;
             }
         }

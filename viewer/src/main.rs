@@ -394,6 +394,10 @@ fn snapshot(conn: Connection, path: &Path, args: &Args) -> Result<()> {
 
 fn run_window(first: Connection, addr: SocketAddr, password: String, args: &Args) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    // No raw input: the window's own key and mouse events are all it needs,
+    // and with raw input on, Windows didn't call the keyboard hook
+    // (keygrab.rs) while the viewer was in front.
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let screen = Arc::new(Mutex::new(Screen::new()));
     let stats = Arc::new(Stats::default());
     let (tx, rx) = mpsc::channel();
