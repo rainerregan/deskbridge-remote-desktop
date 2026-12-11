@@ -23,10 +23,10 @@ use clap::Parser;
 use deskbridge_files::{Config, Direction, Event, Transfers, files_text, names_text, size_text};
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter, SessionKeys};
 use deskbridge_protocol::{
-    AudioChunk, ClipboardData, DEFAULT_PORT, FrameUpdate, HostHandshake, HostMsg, PROTOCOL_VERSION,
+    AudioChunk, ClipboardData, DEFAULT_PORT, FrameUpdate, HostHandshake, HostMsg, PEER_TIMEOUT, PROTOCOL_VERSION,
     ViewerHandshake, ViewerMsg, read_msg, write_msg,
 };
-use xcap::{FrameBufferPool, Monitor, OutputSize, VideoRecorderOptions};
+use xcap::{FrameBufferPool, FrameReceiver, Monitor, OutputSize, VideoRecorder, VideoRecorderOptions};
 
 use audio::AudioCapture;
 use encode::{Codec, Encoder};
@@ -51,7 +51,7 @@ struct Args {
     #[arg(long)]
     list_displays: bool,
     /// Frame rate cap.
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=120))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=120))]
     fps: u32,
     /// How changed screen regions are compressed.
     #[arg(long, value_enum, default_value_t = Codec::Auto)]
@@ -59,10 +59,9 @@ struct Args {
     /// JPEG quality (1-100) for the jpeg and auto codecs.
     #[arg(long, default_value_t = 75, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
-    /// Send every physical pixel of a Retina display instead of its point size.
-    /// Sharper when the viewer window is large, but 4x the data.
-    #[arg(long)]
-    native_resolution: bool,
+    /// How much detail to send from a Retina display (macOS).
+    #[arg(long, value_enum, default_value_t = Resolution::Auto)]
+    resolution: Resolution,
     /// Show the screen but ignore the viewer's mouse and keyboard.
     /// Combine with --no-clipboard for a pure watch mode.
     #[arg(long)]
@@ -84,13 +83,31 @@ struct Args {
     scroll_speed: Option<f32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum Resolution {
+    /// The point size while the viewer window is small, every pixel once
+    /// it's large enough to show them.
+    Auto,
+    /// The display's size in points: a quarter of the pixels on Retina.
+    Points,
+    /// Every physical pixel: sharpest, but 4x the data on Retina.
+    Native,
+}
+
 /// Frames the host may send ahead of the viewer's acks. Keeping this small
 /// stops a slow link from building up seconds of stale frames.
 const MAX_FRAMES_IN_FLIGHT: u64 = 2;
 
-/// Sound chunks (10-20 ms each) that may wait for the connection. When it
-/// stalls for longer, newer sound is dropped instead of building up delay.
-const AUDIO_QUEUE: usize = 32;
+/// Sound chunks (10-20 ms each) and ping answers that may wait for the
+/// connection. When it stalls for longer, newer ones are dropped instead of
+/// building up delay.
+const EXTRAS_QUEUE: usize = 32;
+
+/// What the extras thread sends besides the screen.
+enum Extra {
+    Audio(AudioChunk),
+    Pong(u64),
+}
 
 /// The encrypted sending half of the connection, shared by the screen,
 /// clipboard and sound senders.
@@ -182,6 +199,15 @@ struct Shared {
     acked: AtomicU64,
     full_frame_requested: AtomicBool,
     alive: AtomicBool,
+    /// The viewer's window size as `width << 32 | height`, 0 until it says.
+    viewport: AtomicU64,
+}
+
+impl Shared {
+    fn viewport(&self) -> Option<(u32, u32)> {
+        let packed = self.viewport.load(Ordering::Acquire);
+        (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+    }
 }
 
 fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor) -> Result<()> {
@@ -198,6 +224,7 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
         acked: AtomicU64::new(0),
         full_frame_requested: AtomicBool::new(false),
         alive: AtomicBool::new(true),
+        viewport: AtomicU64::new(0),
     });
 
     let injector = if args.view_only {
@@ -234,10 +261,10 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
     let writer = Arc::new(Mutex::new(writer));
 
     // Sound starts when the viewer asks for it (see input_loop).
-    let (audio_tx, audio_rx) = mpsc::sync_channel::<AudioChunk>(AUDIO_QUEUE);
-    let audio_thread = {
+    let (extras_tx, extras_rx) = mpsc::sync_channel::<Extra>(EXTRAS_QUEUE);
+    let extras_thread = {
         let (writer, shared) = (writer.clone(), shared.clone());
-        thread::Builder::new().name("sound-send".into()).spawn(move || send_audio(&audio_rx, &writer, &shared))?
+        thread::Builder::new().name("extras-send".into()).spawn(move || send_extras(&extras_rx, &writer, &shared))?
     };
 
     let transfers = file_transfers(args, &writer);
@@ -245,10 +272,10 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
     let input_thread = {
         let shared = shared.clone();
         let clipboard_in = clipboard_in.clone();
-        let audio_tx = (!args.no_audio).then_some(audio_tx);
+        let audio_on = !args.no_audio;
         thread::Builder::new()
             .name("input".into())
-            .spawn(move || input_loop(reader, &shared, injector, clipboard_in, audio_tx, transfers))?
+            .spawn(move || input_loop(reader, &shared, injector, clipboard_in, extras_tx, audio_on, transfers))?
     };
 
     let result = stream_screen(&writer, args, monitor, &shared, &clipboard_out);
@@ -256,7 +283,7 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
     shared.alive.store(false, Ordering::Release);
     let _ = stream.shutdown(Shutdown::Both); // unblocks the input thread
     let _ = input_thread.join();
-    let _ = audio_thread.join();
+    let _ = extras_thread.join();
     drop(clipboard_in); // stops the clipboard thread
     result
 }
@@ -311,19 +338,23 @@ fn log_transfer(event: Event) {
     }
 }
 
-/// Sends captured sound as it arrives. Sound skips the frame flow control:
-/// the viewer's buffer covers the moments a large frame holds up the line.
-fn send_audio(chunks: &Receiver<AudioChunk>, writer: &Mutex<Writer>, shared: &Shared) {
+/// Sends captured sound and ping answers as they arrive. Both skip the frame
+/// flow control: the viewer's sound buffer covers the moments a large frame
+/// holds up the line.
+fn send_extras(extras: &Receiver<Extra>, writer: &Mutex<Writer>, shared: &Shared) {
     while shared.alive.load(Ordering::Acquire) {
-        let chunk = match chunks.recv_timeout(Duration::from_millis(200)) {
-            Ok(chunk) => chunk,
+        let first = match extras.recv_timeout(Duration::from_millis(200)) {
+            Ok(extra) => extra,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let mut w = lock(writer);
-        let sent = std::iter::once(chunk)
-            .chain(chunks.try_iter())
-            .try_for_each(|chunk| w.send(&HostMsg::Audio(chunk)))
+        let sent = std::iter::once(first)
+            .chain(extras.try_iter())
+            .try_for_each(|extra| match extra {
+                Extra::Audio(chunk) => w.send(&HostMsg::Audio(chunk)),
+                Extra::Pong(sent_us) => w.send(&HostMsg::Pong { sent_us }),
+            })
             .and_then(|()| w.flush());
         if sent.is_err() {
             return;
@@ -366,7 +397,8 @@ fn authenticate(stream: &TcpStream, password: &str) -> Result<SessionKeys> {
 
     write_msg(&mut w, &HostHandshake::Accepted { proof: keys.proof() })?;
     w.flush()?;
-    stream.set_read_timeout(None)?;
+    // The viewer pings every second, so this much silence means it's gone.
+    stream.set_read_timeout(Some(PEER_TIMEOUT))?;
     log::info!("viewer authenticated; the connection is encrypted");
     Ok(keys)
 }
@@ -376,7 +408,8 @@ fn input_loop(
     shared: &Shared,
     mut injector: Option<Injector>,
     clipboard: Option<Sender<ClipboardData>>,
-    audio: Option<SyncSender<AudioChunk>>,
+    extras: SyncSender<Extra>,
+    audio_on: bool,
     transfers: Transfers,
 ) {
     let mut capture: Option<AudioCapture> = None;
@@ -402,14 +435,12 @@ fn input_loop(
             }
             Ok(ViewerMsg::SetAudio { enabled: false }) => capture = None,
             Ok(ViewerMsg::SetAudio { enabled: true }) => {
-                if capture.is_none()
-                    && let Some(audio) = &audio
-                {
-                    let audio = audio.clone();
+                if capture.is_none() && audio_on {
+                    let extras = extras.clone();
                     // A full queue means the connection is stalled: drop sound
                     // rather than play it late.
                     match audio::start(move |chunk| {
-                        let _ = audio.try_send(chunk);
+                        let _ = extras.try_send(Extra::Audio(chunk));
                     }) {
                         Ok(c) => capture = Some(c),
                         Err(e) => log::warn!("sound is off: {e:#}"),
@@ -417,6 +448,20 @@ fn input_loop(
                 }
             }
             Ok(ViewerMsg::Files(msg)) => transfers.handle(msg),
+            Ok(ViewerMsg::Ping { sent_us }) => {
+                // Dropped when the queue is full: the line is stalled anyway.
+                let _ = extras.try_send(Extra::Pong(sent_us));
+            }
+            Ok(ViewerMsg::Viewport { width, height }) => {
+                shared.viewport.store((u64::from(width) << 32) | u64::from(height), Ordering::Release);
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                log::warn!(
+                    "the viewer went silent for {} s (its PC may have gone to sleep or lost its network)",
+                    PEER_TIMEOUT.as_secs()
+                );
+                break;
+            }
             Err(e) => {
                 log::debug!("input stream closed: {e}");
                 break;
@@ -437,17 +482,14 @@ fn stream_screen(
     clipboard: &Receiver<ClipboardData>,
 ) -> Result<()> {
     let pool = FrameBufferPool::new(3);
-    let options = VideoRecorderOptions::default()
-        .fps(args.fps)
-        // The viewer draws its own (local) pointer, which never lags.
-        .captures_cursor(false)
-        .output_size(if args.native_resolution { OutputSize::Native } else { OutputSize::Logical })
-        .channel_capacity(1)
-        .buffer_pool(pool.clone());
-    let (recorder, frames) = monitor
-        .video_recorder_with_options(options)
-        .context("cannot start screen capture (on macOS, allow Screen Recording for your terminal app)")?;
-    recorder.start().context("cannot start screen capture")?;
+    let points = (monitor.width()?, monitor.height()?);
+    // Only macOS captures at a Retina display's point size; elsewhere, and
+    // on a non-Retina display, there is just the one size.
+    let can_switch = args.resolution == Resolution::Auto
+        && cfg!(target_os = "macos")
+        && monitor.scale_factor().unwrap_or(1.0) > 1.0;
+    let mut size = if args.resolution == Resolution::Native { OutputSize::Native } else { OutputSize::Logical };
+    let (mut recorder, mut frames) = start_capture(monitor, args.fps, size, &pool)?;
     let _awake = KeepAwake::start();
 
     let mut encoder = Encoder::new(args.codec, args.quality);
@@ -465,6 +507,25 @@ fn stream_screen(
         if seq >= shared.acked.load(Ordering::Acquire) + MAX_FRAMES_IN_FLIGHT {
             thread::sleep(Duration::from_millis(1));
             continue;
+        }
+        if can_switch && let Some(viewport) = shared.viewport() {
+            let wanted = wanted_size(size, viewport, points);
+            if wanted != size {
+                let _ = recorder.stop();
+                (recorder, frames, size) = match start_capture(monitor, args.fps, wanted, &pool) {
+                    Ok((recorder, frames)) => {
+                        let detail = if wanted == OutputSize::Native { "every pixel" } else { "the point size" };
+                        log::info!("the viewer window is {}x{}: sending {detail}", viewport.0, viewport.1);
+                        (recorder, frames, wanted)
+                    }
+                    Err(e) => {
+                        log::warn!("cannot change the capture size, keeping it: {e:#}");
+                        shared.viewport.store(0, Ordering::Release); // don't retry until the window changes
+                        let (recorder, frames) = start_capture(monitor, args.fps, size, &pool)?;
+                        (recorder, frames, size)
+                    }
+                };
+            }
         }
         if shared.full_frame_requested.swap(false, Ordering::AcqRel) {
             encoder.request_full();
@@ -501,6 +562,44 @@ fn stream_screen(
     result
 }
 
+fn start_capture(
+    monitor: &Monitor,
+    fps: u32,
+    size: OutputSize,
+    pool: &FrameBufferPool,
+) -> Result<(VideoRecorder, FrameReceiver)> {
+    let options = VideoRecorderOptions::default()
+        .fps(fps)
+        // The viewer shows its own (local) pointer, which never lags.
+        .captures_cursor(false)
+        .output_size(size)
+        // Only the newest frame waits; older ones are dropped.
+        .channel_capacity(1)
+        .buffer_pool(pool.clone());
+    let (recorder, frames) = monitor
+        .video_recorder_with_options(options)
+        .context("cannot start screen capture (on macOS, allow Screen Recording for your terminal app)")?;
+    recorder.start().context("cannot start screen capture")?;
+    Ok((recorder, frames))
+}
+
+/// The capture size for a viewer window of `viewport` pixels showing a
+/// display that is `points` in size. Every pixel is worth sending once the
+/// window shows the screen well above its point size. The gap between the
+/// two thresholds keeps a window resized near the line from restarting
+/// capture over and over.
+fn wanted_size(current: OutputSize, viewport: (u32, u32), points: (u32, u32)) -> OutputSize {
+    if points.0 == 0 || points.1 == 0 {
+        return current;
+    }
+    let zoom = (f64::from(viewport.0) / f64::from(points.0)).min(f64::from(viewport.1) / f64::from(points.1));
+    match current {
+        OutputSize::Logical if zoom > 1.25 => OutputSize::Native,
+        OutputSize::Native if zoom < 1.1 => OutputSize::Logical,
+        other => other,
+    }
+}
+
 /// Logs throughput every few seconds while a viewer is connected.
 struct Stats {
     since: Instant,
@@ -532,8 +631,8 @@ impl Stats {
     }
 }
 
-/// Keeps the Mac's display awake while a viewer is connected, so the screen
-/// does not sleep or lock mid-session. Does nothing elsewhere.
+/// Keeps the Mac and its display awake while a viewer is connected, so the
+/// screen does not sleep or lock mid-session. Does nothing elsewhere.
 struct KeepAwake(Option<std::process::Child>);
 
 impl KeepAwake {
@@ -541,10 +640,11 @@ impl KeepAwake {
         if !cfg!(target_os = "macos") {
             return Self(None);
         }
-        // -d: no display sleep, -i: no idle sleep, -w: stop when we exit.
+        // -d: no display sleep, -i: no idle sleep, -s: no sleep at all while
+        // on power, -w: stop when we exit. Closing the lid still sleeps.
         let pid = std::process::id().to_string();
         let child = std::process::Command::new("caffeinate")
-            .args(["-d", "-i", "-w", &pid])
+            .args(["-d", "-i", "-s", "-w", &pid])
             .spawn()
             .map_err(|e| log::warn!("could not run caffeinate: {e}"))
             .ok();
@@ -605,4 +705,25 @@ fn host_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "host".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_windows_get_every_pixel_and_small_ones_the_point_size() {
+        let points = (1512, 982); // a 14-inch MacBook Pro
+        // Shown 1:1, or smaller: the point size is plenty.
+        assert_eq!(wanted_size(OutputSize::Logical, (1512, 982), points), OutputSize::Logical);
+        assert_eq!(wanted_size(OutputSize::Native, (1200, 800), points), OutputSize::Logical);
+        // Fullscreen on a 1440p monitor (zoom 1.47): every pixel.
+        assert_eq!(wanted_size(OutputSize::Logical, (2560, 1440), points), OutputSize::Native);
+        // A wide window is limited by its height.
+        assert_eq!(wanted_size(OutputSize::Logical, (3840, 1100), points), OutputSize::Logical);
+        // Between the thresholds, nothing changes either way.
+        assert_eq!(wanted_size(OutputSize::Logical, (1780, 1160), points), OutputSize::Logical);
+        assert_eq!(wanted_size(OutputSize::Native, (1780, 1160), points), OutputSize::Native);
+        assert_eq!(wanted_size(OutputSize::Native, (0, 0), (0, 0)), OutputSize::Native);
+    }
 }

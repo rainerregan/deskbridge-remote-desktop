@@ -17,16 +17,30 @@
 //! 5. Either side sends `Clipboard` whenever its clipboard changes.
 //! 6. After [`ViewerMsg::SetAudio`] the host streams [`HostMsg::Audio`].
 //! 7. Files travel either way as [`FileMsg`]s, always started by the viewer.
+//! 8. The viewer sends [`ViewerMsg::Ping`] every [`PING_INTERVAL`], and the
+//!    host answers each with [`HostMsg::Pong`]. A side that hears nothing for
+//!    [`PEER_TIMEOUT`] treats the connection as lost.
+//! 9. The viewer sends [`ViewerMsg::Viewport`] when its window size settles,
+//!    so the host can pick a capture resolution.
 
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub mod hid;
 pub mod secure;
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const DEFAULT_PORT: u16 = 5960;
+
+/// How often the viewer pings the host.
+pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Silence after which either side gives a connection up. Without it, a
+/// machine that sleeps or leaves the network goes unnoticed until TCP
+/// gives up, which takes far longer.
+pub const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Side length of the square tiles the host diffs the screen in.
 pub const TILE_SIZE: u32 = 64;
@@ -65,6 +79,8 @@ pub enum HostMsg {
     /// The next slice of the host's sound output.
     Audio(AudioChunk),
     Files(FileMsg),
+    /// The answer to [`ViewerMsg::Ping`], echoing its `sent_us`.
+    Pong { sent_us: u64 },
 }
 
 /// Encrypted messages from the viewer.
@@ -80,6 +96,11 @@ pub enum ViewerMsg {
     /// Start or stop sending the host's sound.
     SetAudio { enabled: bool },
     Files(FileMsg),
+    /// Proves the viewer is still there. `sent_us` is the viewer's own clock
+    /// in microseconds; the host echoes it so the viewer can time the trip.
+    Ping { sent_us: u64 },
+    /// The viewer's window is `width` x `height` pixels.
+    Viewport { width: u32, height: u32 },
 }
 
 /// File transfer, in either direction. The viewer starts every transfer:
@@ -316,6 +337,15 @@ mod tests {
         write_msg(&mut wire, &ViewerMsg::Files(file.clone())).unwrap();
         let ViewerMsg::Files(back) = read_msg(&mut wire.as_slice(), &mut buf).unwrap() else { panic!() };
         assert_eq!(back, file);
+
+        wire.clear();
+        write_msg(&mut wire, &ViewerMsg::Viewport { width: 2560, height: 1440 }).unwrap();
+        write_msg(&mut wire, &HostMsg::Pong { sent_us: 123_456 }).unwrap();
+        let mut r = wire.as_slice();
+        let ViewerMsg::Viewport { width, height } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((width, height), (2560, 1440));
+        let HostMsg::Pong { sent_us } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!(sent_us, 123_456);
     }
 
     #[test]

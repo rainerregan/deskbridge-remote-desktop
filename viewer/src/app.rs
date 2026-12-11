@@ -17,7 +17,7 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -30,12 +30,24 @@ const BACKGROUND: u32 = 0x00_1E_1E_1E;
 const PIXELS_PER_LINE: f64 = 40.0;
 /// How long a short notice stays in the title.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
+/// How long the window size must hold still before the host hears of it.
+const VIEWPORT_SETTLE: Duration = Duration::from_millis(400);
 
 pub enum UserEvent {
     FrameReady,
+    /// Connected, or connected again, to the host with this name.
+    Connected(String),
+    /// The connection was lost, for this reason. Reconnecting follows.
     Disconnected(String),
+    /// Reconnect attempt number n failed; trying again.
+    Reconnecting(u32),
+    /// The host turned the viewer away; the window closes with this reason.
+    Fatal(String),
     /// The file transfer status line changed.
     TransferStatus,
+    /// A key the key grab took from Windows (see `keygrab`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    GrabbedKey { code: KeyCode, pressed: bool },
 }
 
 /// File transfer, if it's on, and its status line.
@@ -48,12 +60,17 @@ pub struct Files {
 pub struct Stats {
     pub updates: AtomicU64,
     pub bytes: AtomicU64,
+    /// The last ping's round trip, in microseconds; 0 until the first answer.
+    pub rtt_us: AtomicU64,
 }
 
 pub struct Options {
     pub host_name: String,
     pub view_only: bool,
     pub swap_ctrl_cmd: bool,
+    /// Send Windows-key shortcuts to the host while the window is in front.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub grab_win_key: bool,
 }
 
 pub struct App {
@@ -62,6 +79,15 @@ pub struct App {
     tx: Sender<ViewerMsg>,
     stats: Arc<Stats>,
     files: Files,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    proxy: EventLoopProxy<UserEvent>,
+    #[cfg(windows)]
+    keygrab: Option<crate::keygrab::KeyGrab>,
+    /// While the connection is down: what the title says instead of the stats.
+    link_down: Option<String>,
+    /// The window size the host last heard, and when to tell it a new one.
+    viewport_sent: Option<(u32, u32)>,
+    viewport_due: Option<Instant>,
     /// Paths of a drop still arriving (one event per file).
     dropped: Vec<PathBuf>,
     dragging_files: bool,
@@ -91,6 +117,7 @@ impl App {
         tx: Sender<ViewerMsg>,
         stats: Arc<Stats>,
         files: Files,
+        proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         Self {
             options,
@@ -98,6 +125,12 @@ impl App {
             tx,
             stats,
             files,
+            proxy,
+            #[cfg(windows)]
+            keygrab: None,
+            link_down: None,
+            viewport_sent: None,
+            viewport_due: None,
             dropped: Vec::new(),
             dragging_files: false,
             window: None,
@@ -212,7 +245,42 @@ impl App {
         self.held_keys.clear();
         self.ctrl_down = false;
         self.alt_down = false;
+        #[cfg(windows)]
+        if let Some(keygrab) = &self.keygrab {
+            keygrab.reset();
+        }
         self.send_input(InputEvent::ReleaseAll);
+    }
+
+    /// Take Windows-key shortcuts while this window is in front.
+    #[cfg(windows)]
+    fn start_keygrab(&mut self, window: &Window) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if !self.options.grab_win_key || self.options.view_only {
+            return;
+        }
+        let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+            _ => return,
+        };
+        match crate::keygrab::KeyGrab::start(hwnd, self.proxy.clone()) {
+            Ok(keygrab) => {
+                log::info!("while this window is in front, the Windows key and its shortcuts go to the host");
+                self.keygrab = Some(keygrab);
+            }
+            Err(e) => log::warn!("the Windows key stays with this PC: {e}"),
+        }
+    }
+
+    /// Tell the host the window size, once it has held still for a moment.
+    fn send_viewport(&mut self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 || self.viewport_sent == Some((size.width, size.height)) {
+            return;
+        }
+        self.viewport_sent = Some((size.width, size.height));
+        let _ = self.tx.send(ViewerMsg::Viewport { width: size.width, height: size.height });
     }
 
     /// On the first frame, size the window to show the host 1:1 if it fits.
@@ -241,6 +309,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        let dim = self.link_down.is_some();
         let Self { window, surface, scaler, screen, image_rect, .. } = self;
         let (Some(window), Some(surface)) = (window.as_ref(), surface.as_mut()) else { return };
         let size = window.inner_size();
@@ -287,6 +356,10 @@ impl App {
             }
         }
         drop(screen);
+        if dim {
+            // Half brightness: the picture is stale until the host is back.
+            buffer.iter_mut().for_each(|px| *px = (*px >> 1) & 0x7F_7F7F);
+        }
         if let Err(e) = buffer.present() {
             log::warn!("cannot present: {e}");
         }
@@ -303,15 +376,23 @@ impl App {
             (s.width, s.height)
         };
         let mode = if self.options.view_only { " (view only)" } else { "" };
-        self.stats_text = format!("{w}x{h} - {fps:.0} fps - {mbps:.1} Mbit/s{mode}");
+        let ping = match self.stats.rtt_us.load(Ordering::Relaxed) {
+            0 => String::new(),
+            us => format!(" - {} ms ping", us.div_ceil(1000)),
+        };
+        self.stats_text = format!("{w}x{h} - {fps:.0} fps - {mbps:.1} Mbit/s{ping}{mode}");
         self.title_updated = Instant::now();
         self.last_stats = now;
         self.render_title();
     }
 
-    /// File transfer status (if any), host, stats.
+    /// Connection or file transfer status (if any), host, stats.
     fn render_title(&self) {
         let Some(window) = &self.window else { return };
+        if let Some(down) = &self.link_down {
+            window.set_title(&format!("{down} - DeskBridge"));
+            return;
+        }
         let status = if self.dragging_files {
             Some(format!("Drop to send to {}", self.options.host_name))
         } else {
@@ -349,7 +430,10 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        #[cfg(windows)]
+        self.start_keygrab(&window);
         self.window = Some(window);
+        self.viewport_due = Some(Instant::now() + VIEWPORT_SETTLE);
         self.fit_window_to_host();
     }
 
@@ -360,6 +444,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+                self.viewport_due = Some(Instant::now() + VIEWPORT_SETTLE);
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Focused(false) => self.release_everything(),
@@ -418,11 +503,38 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            UserEvent::Connected(host_name) => {
+                if self.link_down.take().is_some() {
+                    log::info!("reconnected to {host_name}");
+                }
+                self.options.host_name = host_name;
+                // A new host session knows nothing yet: tell it the window size.
+                self.viewport_sent = None;
+                self.viewport_due = Some(Instant::now());
+                self.render_title();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             UserEvent::Disconnected(reason) => {
+                self.release_everything();
+                self.stats.rtt_us.store(0, Ordering::Relaxed);
+                self.link_down = Some(format!("Reconnecting to {} ({reason})", self.options.host_name));
+                self.render_title();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            UserEvent::Reconnecting(attempt) => {
+                self.link_down = Some(format!("Reconnecting to {} (try {attempt})", self.options.host_name));
+                self.render_title();
+            }
+            UserEvent::Fatal(reason) => {
                 self.exit_reason = Some(reason);
                 event_loop.exit();
             }
             UserEvent::TransferStatus => self.render_title(),
+            UserEvent::GrabbedKey { code, pressed } => self.on_key(code, pressed),
         }
     }
 
@@ -435,7 +547,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.title_updated.elapsed() >= Duration::from_secs(1) {
             self.update_stats();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.title_updated + Duration::from_secs(1)));
+        if self.viewport_due.is_some_and(|due| Instant::now() >= due) {
+            self.viewport_due = None;
+            self.send_viewport();
+        }
+        let wake = self.title_updated + Duration::from_secs(1);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.viewport_due.map_or(wake, |due| due.min(wake))));
     }
 }
 

@@ -1,15 +1,15 @@
 [package]
 name = "deskbridge-host"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Shares this machine's screen and accepts mouse/keyboard input from a DeskBridge viewer"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-deskbridge-clipboard = { version = "0.1.0", path = "../clipboard" }
-deskbridge-files = { version = "0.1.0", path = "../files" }
-deskbridge-protocol = { version = "0.1.0", path = "../protocol" }
+deskbridge-clipboard = { version = "0.2.0", path = "../clipboard" }
+deskbridge-files = { version = "0.2.0", path = "../files" }
+deskbridge-protocol = { version = "0.2.0", path = "../protocol" }
 enigo = "0.6.1"
 env_logger = "0.11.13"
 jpeg-encoder = "0.7.1"

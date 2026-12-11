@@ -112,10 +112,29 @@ once and you can leave out `--password`.
 - **Keyboard:** with a Mac host, PC **Ctrl acts as ⌘ Command** (so Ctrl+C,
   Ctrl+V, Ctrl+Tab do what you expect), the **Windows key acts as Control**,
   and **Alt is ⌥ Option**. Use `--no-swap-ctrl-cmd` to keep Ctrl as Control.
-- Windows keeps some shortcuts for itself (Win+L, Ctrl+Alt+Del, Alt+Tab), so
-  those never reach the Mac.
-- The title bar shows the frame rate and bandwidth.
+- **Switching desktops (Spaces):** while the viewer window is in front, the
+  Windows key and its shortcuts go to the Mac instead of Windows. Since Win
+  is Control there:
+
+  | On the PC | On the Mac |
+  |---|---|
+  | Win+← / Win+→ | Move one desktop left / right |
+  | Win+↑ | Mission Control |
+  | Win+↓ | App Exposé |
+  | Win+1, Win+2… | Go to desktop 1, 2… (turn these on under System Settings → Keyboard → Keyboard Shortcuts → Mission Control) |
+
+  Click any other window and the Windows key is the PC's again. Start the
+  viewer with `--local-win-key` to always leave it to the PC.
+- Windows still keeps Win+L, Ctrl+Alt+Del and Alt+Tab for itself, so those
+  never reach the Mac.
+- The title bar shows the frame rate, bandwidth and the round trip to the
+  Mac (`3 ms ping`). On a home network the ping should stay under 10 ms; if it
+  jumps to 100 ms or more, the network is the bottleneck, not DeskBridge.
 - Leaving the window releases any keys or buttons still held on the Mac.
+- **If the connection drops** (the Mac sleeps, Wi-Fi blips, the host
+  restarts), the window stays open with the last picture dimmed and the title
+  says `Reconnecting…`. It tries again every 2 seconds and carries on by
+  itself once the Mac answers. Close the window to give up.
 
 ### Clipboard
 
@@ -190,8 +209,9 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 | Default: crisp for typing, light for video and scrolling | `--codec auto` |
 | Wired gigabit, want every frame pixel-perfect | `--codec lossless` |
 | Slow Wi-Fi | `--codec jpeg --quality 60` |
-| Smoother motion (uses more CPU and bandwidth) | `--fps 60` |
-| Viewer window bigger than the Mac's screen, want Retina sharpness | `--native-resolution` |
+| Less CPU and bandwidth, motion a bit less smooth | `--fps 30` (default 60) |
+| Always send every Retina pixel, whatever the window size | `--resolution native` |
+| Always send the point size (a quarter of the pixels), e.g. on slow Wi-Fi | `--resolution points` |
 | Share an external monitor attached to the Mac | `--list-displays`, then `--display 1` |
 | Scrolling too fast or slow | `--scroll-speed 2` (default 3 on Mac) |
 | No clipboard sharing | `--no-clipboard` on either side |
@@ -202,6 +222,15 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 `auto` sends small changes losslessly. When a big part of the screen changes
 (scrolling, video) it sends JPEG, then resends those areas losslessly once
 they've been still for 0.3 s, so text sharpens again.
+
+On a Retina Mac the default, `--resolution auto`, follows the viewer window:
+while the window shows the Mac's screen bigger than its point size (say a
+1512×982-point MacBook screen in a 2560×1440 fullscreen window), the host
+sends every Retina pixel so text stays sharp; in a smaller window it sends
+the point size, a quarter of the data. The host's log says when it switches.
+
+For the lowest latency, use a cable on at least one side, or keep both on
+5 GHz Wi-Fi close to the router.
 
 ## Security: read this
 
@@ -226,14 +255,21 @@ they've been still for 0.3 s, so text sharpens again.
   as Tailscale or WireGuard and connect through that.
 - macOS shows its screen-recording indicator while a viewer is connected.
 - While a viewer is connected the host runs `caffeinate`, so the Mac's
-  display doesn't sleep or lock in the middle of a session.
+  display doesn't sleep or lock in the middle of a session, and (on power)
+  the Mac itself doesn't go to sleep.
 
 ## Limitations
 
 - The Mac has to be awake, logged in and unlocked: macOS doesn't let apps
-  capture the login or lock screen. With the lid closed a MacBook sleeps
-  unless an external display, keyboard and power are connected.
-- One viewer at a time; a second one waits until the first disconnects.
+  capture the login or lock screen.
+- **Closing a MacBook's lid puts it to sleep**, whatever DeskBridge does,
+  unless an external display, keyboard and power are connected. The viewer
+  then shows `Reconnecting…` until you open the lid. Leave the lid open
+  (you can turn the brightness all the way down), and keep the Mac on power:
+  on battery macOS may still sleep it.
+- One viewer at a time; a second one waits until the first disconnects. A
+  viewer that vanishes without saying goodbye (its PC slept or lost the
+  network) is dropped after 10 seconds.
 - Sound goes one way, Mac to PC: the PC's microphone isn't sent.
 - You can't drag files out of the window onto the PC. Copy them in Finder
   and press Ctrl+Alt+D instead.
@@ -244,7 +280,8 @@ they've been still for 0.3 s, so text sharpens again.
 
 - **Capture:** `xcap`'s video recorder, which uses ScreenCaptureKit on macOS
   and DXGI on Windows. On Retina displays the Mac scales frames down to point
-  size, so there's a quarter of the data.
+  size, a quarter of the data, unless the viewer reports a window big enough
+  to use every pixel; then the host restarts the capture at full resolution.
 - **Diffing:** each frame is split into 64×64 tiles. Only tiles that changed
   are sent, with runs of neighbouring tiles merged into rectangles. Single-colour
   areas cost 3 bytes; the rest is LZ4-compressed RGB or JPEG. Encoding runs in
@@ -254,7 +291,14 @@ they've been still for 0.3 s, so text sharpens again.
 - **Input:** the viewer sends physical keys as USB HID codes (layout
   independent) and the pointer as a fraction of the screen. The host maps
   them to macOS key codes and posts them with `enigo` (CGEvent), including
-  drag events and double-click counts.
+  drag events and double-click counts. On Windows a low-level keyboard hook
+  (`WH_KEYBOARD_LL`) takes the Windows key and the keys pressed with it
+  before the shell sees them, but only while the viewer window is in front.
+- **Staying connected:** the viewer pings the host every second and the host
+  answers, which gives the ping in the title. Either side that hears nothing
+  for 10 seconds treats the connection as dead, instead of waiting for TCP to
+  give up minutes later. The viewer then reconnects with the same window,
+  asks for sound again, and passes on anything you copied meanwhile.
 - **Clipboard:** each side polls the OS clipboard's change counter four times
   a second (`changeCount` on macOS, `GetClipboardSequenceNumber` on Windows),
   which costs nothing until something is copied. It then reads the contents
@@ -292,7 +336,8 @@ they've been still for 0.3 s, so text sharpens again.
 | `host/src/encode.rs` | Tile diffing and encoding |
 | `host/src/input.rs`, `keymap.rs` | Replaying mouse and keyboard |
 | `host/src/audio.rs` | Sound capture (ScreenCaptureKit, WASAPI loopback) |
-| `viewer/src/main.rs` | Connecting, network threads, `--snapshot`, `--send` and `--fetch` |
+| `viewer/src/main.rs` | Connecting, reconnecting, network threads, `--snapshot`, `--send` and `--fetch` |
+| `viewer/src/keygrab.rs` | Sending Windows-key shortcuts to the host |
 | `viewer/src/audio.rs` | Sound playback and its buffer |
 | `viewer/src/transfer.rs` | File transfer progress in the title bar |
 | `viewer/src/app.rs` | Window, scaling, input capture |
@@ -351,7 +396,9 @@ zips as a release. The steps are in `.github/workflows/release.yml`.
 | Sound crackles or drops out | Usually Wi-Fi congestion: the buffer grows by itself after each dropout. A wired connection or `--codec jpeg --quality 60` leaves more room for it |
 | `no files are copied on the Mac` after Ctrl+Alt+D | Select the files in Finder and press Ctrl+C in the viewer (⌘C) first. Copied text doesn't count |
 | `Sending stopped: … Operation not permitted` (or receiving) | macOS blocked Terminal from that folder. Allow it under System Settings → Privacy & Security → Files and Folders, or start the host with `--save-to` another folder |
-| `host speaks protocol 5, viewer speaks 4` (or the other way round) | Rebuild both programs from the same version of this folder |
+| `host speaks protocol 6, viewer speaks 5` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
+| `Reconnecting to … (no answer for 10 s)` | The Mac stopped answering: usually it went to sleep (lid closed, or on battery) or its Wi-Fi dropped. Open the lid, plug it in, and the viewer carries on by itself. The host's log says `the viewer went silent` if it was the PC's side instead |
+| Win+←/→ moves Windows windows instead of switching Mac desktops | Click inside the viewer window first so it's in front, and check you didn't start it with `--local-win-key` |
 | `the host could not prove it knows the password` | Something on your network answered in place of your Mac. Check the address; don't continue on that network until you know why |
 | `a message failed its integrity check` | The connection was corrupted or tampered with on the way. Reconnect; if it keeps happening, check your network |
 | Windows build fails with `LNK1104: cannot open file` | The folder path is too long for the MSVC linker: build from a shorter path or set `CARGO_TARGET_DIR=C:\t` |
