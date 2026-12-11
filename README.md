@@ -1,5 +1,7 @@
 # DeskBridge
 
+[![CI](https://github.com/rainerregan/deskbridge-remote-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/rainerregan/deskbridge-remote-desktop/actions/workflows/ci.yml)
+
 See and control your Mac from your Windows PC over the local network, in an
 ordinary window you can drag to any monitor, resize or make fullscreen. The
 Mac's sound plays on the PC, the clipboard is shared both ways, and files
@@ -24,12 +26,12 @@ move in either direction. It's written in Rust and has two programs:
 ## Set up the Mac (host)
 
 1. Get the host. The quickest way is the ready-built one from the
-   [latest release](https://github.com/rainerregan/mac-remote-desktop/releases/latest),
+   [latest release](https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest),
    downloaded in Terminal. (After a browser download, macOS blocks the
    unsigned program.)
 
    ```bash
-   curl -LO https://github.com/rainerregan/mac-remote-desktop/releases/latest/download/deskbridge-macos.zip
+   curl -LO https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest/download/deskbridge-macos.zip
    unzip deskbridge-macos.zip
    cd deskbridge-macos
    ```
@@ -40,8 +42,8 @@ move in either direction. It's written in Rust and has two programs:
    ```bash
    xcode-select --install
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   git clone https://github.com/rainerregan/mac-remote-desktop.git
-   cd mac-remote-desktop
+   git clone https://github.com/rainerregan/deskbridge-remote-desktop.git
+   cd deskbridge-remote-desktop
    cargo build --release -p deskbridge-host
    cd target/release
    ```
@@ -74,7 +76,7 @@ move in either direction. It's written in Rust and has two programs:
 ## Set up the PC (viewer)
 
 1. Get the viewer: download `deskbridge-windows.zip` from the
-   [latest release](https://github.com/rainerregan/mac-remote-desktop/releases/latest)
+   [latest release](https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest)
    and unzip it. Use the same release on the Mac and the PC.
 
    To build it yourself instead, install Rust with the installer from
@@ -82,8 +84,8 @@ move in either direction. It's written in Rust and has two programs:
    Studio build tools Rust needs), then build the source:
 
    ```powershell
-   git clone https://github.com/rainerregan/mac-remote-desktop.git
-   cd mac-remote-desktop
+   git clone https://github.com/rainerregan/deskbridge-remote-desktop.git
+   cd deskbridge-remote-desktop
    cargo build --release -p deskbridge-viewer
    cd target\release
    ```
@@ -318,7 +320,9 @@ Windows, `--fetch` brings over what's copied in Explorer. Measured with both
 programs on one PC: 210 MB went each way in about 0.6 s, and a 2.1 GB file
 in 13 s. Over a network the link sets the pace.
 
-`cargo test --workspace` runs the unit tests. `cargo test -p deskbridge-viewer
+`cargo test --workspace` runs the unit tests. GitHub Actions also runs them
+on a Mac and on Windows for every push (`.github/workflows/ci.yml`); the
+badge at the top shows the latest result. `cargo test -p deskbridge-viewer
 -- --ignored` also plays a moment of silence through the real output device.
 
 ## Making a release
