@@ -5,12 +5,21 @@
 See and control your Mac from your Windows PC over the local network, in an
 ordinary window you can drag to any monitor, resize or make fullscreen. The
 Mac's sound plays on the PC, the clipboard is shared both ways, and files
-move in either direction. It's written in Rust and has two programs:
+move in either direction. It's written in Rust.
+
+You use two of its programs: an app on each machine.
 
 | Program | Runs on | What it does |
 |---|---|---|
-| `deskbridge-host` | the **Mac** (also works on Windows) | Captures its displays (one viewer each), sends the parts that changed, replays your mouse and keyboard |
-| `deskbridge-viewer` | the **PC** (also builds on macOS/Linux) | Shows the host screen in a window and sends your mouse and keyboard |
+| **DeskBridge.app** | the **Mac** | Sits in the menu bar and shares the Mac. Its menu shows the address and password |
+| **DeskBridge.exe** | the **PC** | A small window: pick the Mac, type the password, click Connect |
+
+Underneath are two commands, which you can also run yourself:
+
+| Command | Runs on | What it does |
+|---|---|---|
+| `deskbridge-host` | the **Mac** (also works on Windows) | Captures its displays (one viewer each), sends the parts that changed, replays your mouse and keyboard. DeskBridge.app is this program |
+| `deskbridge-viewer` | the **PC** (also builds on macOS/Linux) | Shows the host screen in a window and sends your mouse and keyboard. DeskBridge.exe starts it for you |
 
 ```
   PC (you sit here)                           Mac (being controlled)
@@ -23,7 +32,85 @@ move in either direction. It's written in Rust and has two programs:
  └────────────────────┘                   └──────────────────────────┘
 ```
 
-## Set up the Mac (host)
+## Quick start
+
+### On the Mac
+
+1. Download the app in Terminal. (After a browser download, macOS blocks
+   the unsigned app until you run
+   `xattr -dr com.apple.quarantine deskbridge-macos`.)
+
+   ```bash
+   curl -LO https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest/download/deskbridge-macos.zip
+   unzip deskbridge-macos.zip
+   ```
+
+2. Drag `DeskBridge.app` from the `deskbridge-macos` folder to
+   **Applications** and open it. It has no window and no Dock icon: look for
+   the two small screens in the **menu bar**, at the top right.
+
+3. macOS asks for two permissions the first time. Both are under System
+   Settings → Privacy & Security, and both go to **DeskBridge**:
+   - **Screen & System Audio Recording**, so it can show the screen and
+     send the sound. Quit and reopen DeskBridge afterwards.
+   - **Accessibility**, so the PC's mouse and keyboard work.
+
+   The menu says `Allow Screen Recording…` or `Allow Accessibility…` while
+   one is missing; click the line to open the right page of System Settings.
+   If the macOS firewall asks whether DeskBridge may accept incoming
+   connections, click **Allow**.
+
+4. Click the icon. The menu shows what the PC needs:
+
+   | In the menu | What it does |
+   |---|---|
+   | `Ready for a viewer` | The first line says how things are: ready, how many viewers are connected, or what is wrong |
+   | `Copy Address: 192.168.1.23` | The Mac's address. Click to copy it |
+   | `Copy Password: abcd-efgh-jkmn` | The password. It stays the same until you choose **New Password**, which also disconnects whoever is connected |
+   | **Second Display** | Adds a display in software, in the size of the PC monitor it will be shown on. See [A second monitor](#a-second-monitor) |
+   | **Mouse and Keyboard Control**, **Sound**, **Clipboard**, **Files** | What viewers get. Changing one reconnects the viewers with the new setting |
+   | **Open at Login** | Starts DeskBridge whenever you log in to the Mac |
+   | **Show Log** | What the host has been doing, for when something doesn't work |
+
+After an update, macOS treats the new app as a different program: turn
+DeskBridge off and on again under both permissions (or remove it there with
+**−** and let it ask again).
+
+### On the PC
+
+1. Download `deskbridge-windows.zip` from the
+   [latest release](https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest)
+   and unzip it. Use the same release on the Mac and the PC.
+
+2. Open **DeskBridge.exe**. If Windows says it protected your PC, choose
+   **More info**, then **Run anyway**. The first time, Windows Firewall may
+   ask whether DeskBridge may use the network; allow it on private networks,
+   so it can find the Mac.
+
+3. Your Mac appears under **On this network** within a couple of seconds.
+   Click it, type the password from the Mac's menu, and click **Connect**
+   (or double-click the Mac once its password is remembered).
+
+   - **Remember the password on this PC** keeps it in the Windows Credential
+     Manager, so next time it is one click.
+   - **Open a window for every display** gives you one window per Mac
+     display; untick it for just the main one.
+   - If the Mac is not listed (some networks don't pass the search on), type
+     the address from the Mac's menu into **Address**. Macs you have
+     connected to stay in the list, marked `not answering` while they are
+     away; **Forget** removes one and its password.
+
+4. The DeskBridge window gets out of the way while you are connected.
+   **Disconnect** in it, or closing it, closes the Mac's windows. Closing
+   those windows yourself brings it back.
+
+Keep `deskbridge-viewer.exe` in the same folder: DeskBridge.exe is the front
+door, the viewer does the work.
+
+## The Mac from Terminal (host)
+
+Everything the app does can be done with the `deskbridge-host` command,
+which has more options (see [Tuning](#tuning)).
 
 1. Get the host. The quickest way is the ready-built one from the
    [latest release](https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest),
@@ -73,7 +160,10 @@ move in either direction. It's written in Rust and has two programs:
      folder, macOS asks whether Terminal may access it. Click **Allow**; you
      can do that through the viewer.
 
-## Set up the PC (viewer)
+To put a host you start this way in the menu bar, add `--menu-bar`. The
+app's permissions then belong to Terminal, as above.
+
+## The PC from PowerShell (viewer)
 
 1. Get the viewer: download `deskbridge-windows.zip` from the
    [latest release](https://github.com/rainerregan/deskbridge-remote-desktop/releases/latest)
@@ -103,6 +193,10 @@ move in either direction. It's written in Rust and has two programs:
 Instead of the IP you can usually use the Mac's name with `.local`, e.g.
 `.\deskbridge-viewer.exe Your-MacBook.local`. Set `$env:DESKBRIDGE_PASSWORD`
 once and you can leave out `--password`.
+
+Don't know the address? `.\deskbridge-viewer.exe --find` lists the hosts
+that answer on your network, and `--list-displays` after an address shows
+that host's displays.
 
 ## Using it
 
@@ -143,7 +237,9 @@ two monitors on the PC work like two monitors on the Mac.
 
 If the Mac has only its own screen, the host can add a display in software.
 Give it the size of the PC monitor it will be shown on, so it appears pixel
-for pixel:
+for pixel. In the app, choose that size under **Second Display** in the
+menu (and **Off** to take it away); the app adds it again each time it
+starts. From Terminal:
 
 ```bash
 ./deskbridge-host --virtual-display 2560x1440
@@ -157,7 +253,8 @@ The host lists it with the others when it starts:
             1: DeskBridge 1, 2560x1440 at scale 1 (software)
 ```
 
-On the PC, one command opens a window for every display:
+On the PC, DeskBridge.exe opens a window for every display unless you
+untick that. So does one command:
 
 ```powershell
 .\deskbridge-viewer.exe 192.168.1.23 --all-displays
@@ -314,6 +411,18 @@ For the lowest latency, use a cable on at least one side, or keep both on
   anyone else. It's fine for your home or office network, but **don't forward
   port 5960 to the internet**. To reach your Mac from outside, use a VPN such
   as Tailscale or WireGuard and connect through that.
+- **Finding hosts:** a host answers the question "is a DeskBridge host
+  here?" on UDP port 5960 with its name, system and port, and only to
+  addresses on a local network. That is all anyone learns without the
+  password, and an answer that lies gets nowhere: connecting still needs the
+  password on both sides. Start the host with `--no-discovery` to stay
+  silent; viewers then need the address.
+- **Where passwords are kept:** the Mac app keeps its password in
+  `~/Library/Application Support/DeskBridge/host.conf`, which only your
+  account can read, so it survives a restart. The PC keeps a password only
+  if you tick **Remember**, and then in the Windows Credential Manager, not
+  in a file. Passwords are never put on a command line or in a log: the
+  window hands the password to the viewer through its environment.
 - macOS shows its screen-recording indicator while a viewer is connected.
 - While a viewer is connected the host runs `caffeinate`, so the Mac's
   display doesn't sleep or lock in the middle of a session, and (on power)
@@ -362,6 +471,20 @@ For the lowest latency, use a cable on at least one side, or keep both on
   fails, the host carries on with JPEG.
 - **Flow control:** the viewer acks each update and the host stays at most two
   captures ahead. On a slow link you get fewer but fresh frames, not lag.
+- **Finding hosts:** the window (and `--find`) sends `DeskBridge?` to the
+  network's broadcast addresses and to the hosts it remembers, on UDP port
+  5960, every three seconds. Hosts answer with a line of text each. To list
+  a host's displays the viewer connects, proves it knows the password, and
+  asks for the list in place of a display; that takes no display's seat, so
+  it works while other viewers are connected.
+- **The two apps:** DeskBridge.exe is a small `egui` window. It doesn't
+  contain the viewer: it starts `deskbridge-viewer.exe` once per display and
+  reads what each one reports. DeskBridge.app is `deskbridge-host` in an app
+  bundle; started that way (or with `--menu-bar`) it serves viewers on
+  background threads while the main thread runs the menu (`tray-icon`). The
+  menu's switches replace the options the next viewer is served with and
+  drop the connected ones, which reconnect by themselves. **Open at Login**
+  writes a launch agent to `~/Library/LaunchAgents`.
 - **Displays:** a viewer's first encrypted message names the display it
   wants, and the host's answer lists all of them. Passwords are still checked
   one connection at a time, which keeps guessing slow; after that each
@@ -412,6 +535,8 @@ For the lowest latency, use a cable on at least one side, or keep both on
 | Path | Contents |
 |---|---|
 | `protocol/` | Messages, framing, key exchange and encryption, HID key codes |
+| `protocol/src/discovery.rs` | Finding hosts on the network |
+| `protocol/src/conf.rs`, `icon.rs` | Settings files; the icon, drawn in code |
 | `clipboard/` | Clipboard sync shared by host and viewer |
 | `files/` | File transfer shared by host and viewer |
 | `video/` | H.264 encoding and decoding (VideoToolbox, Media Foundation), colour conversion, the test page |
@@ -419,6 +544,10 @@ For the lowest latency, use a cable on at least one side, or keep both on
 | `host/src/encode.rs` | Tile diffing; choosing lossless, video or JPEG; encoding |
 | `host/src/input.rs`, `keymap.rs` | Replaying mouse and keyboard |
 | `host/src/audio.rs` | Sound capture (ScreenCaptureKit, WASAPI loopback) |
+| `host/src/menubar.rs` | The Mac's menu bar icon and menu |
+| `host/src/virtual_display.rs` | Software displays |
+| `launcher/` | DeskBridge.exe: the window, the list of hosts, remembered passwords, starting viewers |
+| `scripts/make-mac-app.sh` | Wraps the host in DeskBridge.app |
 | `viewer/src/main.rs` | Connecting, reconnecting, network threads, `--snapshot`, `--send` and `--fetch` |
 | `viewer/src/keygrab.rs` | Sending Windows-key shortcuts to the host |
 | `viewer/src/audio.rs` | Sound playback and its buffer |
@@ -457,6 +586,21 @@ Windows, `--fetch` brings over what's copied in Explorer. Measured with both
 programs on one PC: 210 MB went each way in about 0.6 s, and a 2.1 GB file
 in 13 s. Over a network the link sets the pace.
 
+The window can be tried the same way. Start the host as above, then
+`cargo run --release -p deskbridge-launcher`; build the viewer first, since
+the window looks for it next to itself. With `DESKBRIDGE_UI_TEST` set to a
+folder, `DESKBRIDGE_UI_TEST_HOST` to the host's address and
+`DESKBRIDGE_PASSWORD` to its password, the window connects, disconnects and
+closes by itself, saving pictures of each stage and a `report.txt` in that
+folder. `DESKBRIDGE_CONFIG` names another folder for its settings.
+
+The menu bar needs a Mac. `deskbridge-host --menu-bar --check` builds the
+real menu, clicks through it without a hand on the mouse (a switch, a new
+password, a second display on and off) and reports what happened. GitHub
+Actions runs that on a Mac for every push, against an app bundle put
+together the way a release does it, and shows the result as a notice on the
+run.
+
 `cargo test --workspace` runs the unit tests. GitHub Actions also runs them
 on a Mac and on Windows for every push (`.github/workflows/ci.yml`); the
 badge at the top shows the latest result. `cargo test -p deskbridge-viewer
@@ -467,22 +611,30 @@ badge at the top shows the latest result. `cargo test -p deskbridge-viewer
 Push a tag that starts with `v`:
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
-GitHub Actions then builds both programs on a Mac (one file for Apple
-Silicon and Intel) and on Windows, runs the tests on both, and publishes the
+GitHub Actions then builds the programs on a Mac (one file each for Apple
+Silicon and Intel together) and on Windows, runs the tests on both, wraps
+the host in DeskBridge.app and clicks through its menu, and publishes the
 zips as a release. The steps are in `.github/workflows/release.yml`.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
+| The Mac isn't listed in DeskBridge.exe | Type the address from the Mac's menu into **Address**: connecting doesn't need the list. The search needs both machines on the same network (not a guest Wi-Fi), Windows Firewall to let DeskBridge use private networks, and a host that wasn't started with `--no-discovery` |
+| A host is listed as `another version of DeskBridge` | Use the same release on both machines |
+| `deskbridge-viewer.exe has to be in the same folder as this program` | Keep the files of the zip together: DeskBridge.exe starts the viewer that sits next to it |
+| macOS says DeskBridge.app is damaged or can't be opened | A browser download marked it. Run `xattr -dr com.apple.quarantine` on the folder you unzipped (or on the app), then open it again |
+| No icon in the menu bar after opening the app | A crowded menu bar hides icons behind the notch on some MacBooks: quit a few menu bar apps. Otherwise run `DeskBridge.app/Contents/MacOS/DeskBridge --menu-bar` in Terminal and read what it says |
+| The menu says `Port 5960 is in use` | Another DeskBridge host is running, perhaps one you started in Terminal. Stop it; the app takes over within five seconds |
+| It worked until the app was updated | macOS ties the permissions to the exact program. Under Privacy & Security, turn DeskBridge off and on again for Screen & System Audio Recording and for Accessibility, then quit and reopen it |
 | `cannot reach the host` | Check the IP, check that the host is running, and allow it through the Mac firewall |
-| `wrong password` | The password is case-sensitive; random ones change every time the host starts |
-| Black window | Grant Screen Recording to Terminal and reopen Terminal |
-| You can see the Mac but not control it | Grant Accessibility to Terminal, then reconnect |
+| `wrong password` | The password is case-sensitive. The app keeps its password until you choose New Password; a host started in Terminal without one makes up a new one every time |
+| Black window | Grant Screen Recording to DeskBridge (or to Terminal, if the host runs there), then quit and reopen it |
+| You can see the Mac but not control it | Grant Accessibility to DeskBridge (or Terminal), then reconnect. In the app, check that **Mouse and Keyboard Control** is ticked |
 | Paste doesn't bring over what you copied | Copy it again after connecting; check both terminals for `clipboard:` lines; make sure neither side runs with `--no-clipboard` |
 | No sound | The viewer must log `playing the host's sound on …` and the host `capturing the Mac's sound`. If the host logs `sound is off`, check macOS is 13 or newer and Screen & System Audio Recording is granted. Make sure neither side runs with `--no-audio`, and check the PC's volume and output device |
 | Sound crackles or drops out | Usually Wi-Fi congestion: the buffer grows by itself after each dropout. A wired connection or a lower `--bitrate` leaves more room for it |
@@ -495,7 +647,7 @@ zips as a release. The steps are in `.github/workflows/release.yml`.
 | `there is no display 2` | The numbers are the ones `deskbridge-host --list-displays` prints, starting at 0. A software display only exists while the host that added it is running |
 | The host logs `no 2560x1440 software display: …` | macOS refused to add the display; the message says why. The host carries on with the Mac's real displays. Sizes from 640x480 to 7680x4320 are accepted |
 | The pointer moves the wrong way between the two windows | The Mac thinks the displays sit the other way round. Fix it under System Settings → Displays → Arrange |
-| `host speaks protocol 8, viewer speaks 7` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
+| `host speaks protocol 9, viewer speaks 8` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
 | `Reconnecting to … (no answer for 10 s)` | The Mac stopped answering: usually it went to sleep (lid closed, or on battery) or its Wi-Fi dropped. Open the lid, plug it in, and the viewer carries on by itself. The host's log says `the viewer went silent` if it was the PC's side instead |
 | Win+←/→ moves Windows windows instead of switching Mac desktops | Click inside the viewer window first so it's in front, and check you didn't start it with `--local-win-key`. The viewer's terminal should say `while this window is in front, the Windows key and its shortcuts go to the host` when it starts |
 | Win+←/→ does nothing at all | Look at the viewer's terminal. If it says `Win+ArrowRight went to the host as Control+ArrowRight`, the keys reached the Mac: check that you have more than one desktop (Mission Control, + at the top) and that the shortcuts are on under System Settings → Keyboard → Keyboard Shortcuts → Mission Control. If it says nothing, the PC kept the keys |

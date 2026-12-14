@@ -29,16 +29,23 @@
 //!     The host may then send big or animated changes as [`HostMsg::Video`],
 //!     acked like frames and numbered in the same sequence. A video frame
 //!     and the tiles sent with it from the same capture share a number.
+//! 11. A viewer that only wants to know what the host has sends
+//!     [`ViewerMsg::ListDisplays`] in place of `Start`. The host answers
+//!     [`HostMsg::Displays`] and hangs up. Before any of this, a viewer can
+//!     look for hosts on the network: see [`discovery`].
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+pub mod conf;
+pub mod discovery;
 pub mod hid;
+pub mod icon;
 pub mod secure;
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 pub const DEFAULT_PORT: u16 = 5960;
 
 /// How often the viewer pings the host.
@@ -102,6 +109,9 @@ pub enum HostMsg {
     /// which can change, from a request that can never work, such as a
     /// display the host does not have.
     Refused { reason: String, try_again: bool },
+    /// The answer to [`ViewerMsg::ListDisplays`]: `default` is the display
+    /// a viewer gets when it asks for none.
+    Displays { host_name: String, host_os: String, default: u32, displays: Vec<DisplayInfo> },
 }
 
 /// One of the host's displays, as `deskbridge-host --list-displays` numbers them.
@@ -143,6 +153,10 @@ pub enum ViewerMsg {
     /// clipboard sharing and file transfer: a second window onto the same
     /// host leaves them to the first.
     Start { display: Option<u32>, clipboard: bool, files: bool },
+    /// In place of [`ViewerMsg::Start`]: ask which displays the host has,
+    /// without showing any. It needs the password like everything else, so
+    /// it also tells a viewer whether its password is right.
+    ListDisplays,
 }
 
 /// File transfer, in either direction. The viewer starts every transfer:
@@ -438,6 +452,16 @@ mod tests {
         assert_eq!((display, displays), (1, vec![second]));
         let HostMsg::Refused { reason, try_again } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
         assert_eq!((reason.as_str(), try_again), ("there is no display 4", false));
+
+        wire.clear();
+        let only = DisplayInfo { index: 0, name: "Built-in".into(), width: 1512, height: 982, main: true };
+        write_msg(&mut wire, &ViewerMsg::ListDisplays).unwrap();
+        let list = HostMsg::Displays { host_name: "mac".into(), host_os: "macos".into(), default: 0, displays: vec![only.clone()] };
+        write_msg(&mut wire, &list).unwrap();
+        let mut r = wire.as_slice();
+        assert!(matches!(read_msg(&mut r, &mut buf).unwrap(), ViewerMsg::ListDisplays));
+        let HostMsg::Displays { default, displays, .. } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((default, displays), (0, vec![only]));
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use deskbridge_files::{Config, Direction, Event, Transfers, names_text, size_text};
+use deskbridge_protocol::discovery;
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter};
 use deskbridge_protocol::{
     ClipboardData, DEFAULT_PORT, DISPLAY_WAIT, DisplayInfo, HostHandshake, HostMsg, PEER_TIMEOUT, PING_INTERVAL,
@@ -45,7 +46,19 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 #[command(version)]
 struct Args {
     /// Host address: an IP (192.168.1.23), a name (my-mac.local), optionally with :port.
-    host: String,
+    #[arg(required_unless_present = "find")]
+    host: Option<String>,
+    /// Look for hosts on this network, print their addresses, and exit.
+    #[arg(long, conflicts_with_all = ["host", "snapshot", "send", "fetch", "all_displays"])]
+    find: bool,
+    /// Print the host's displays and exit. Needs the password, so it also
+    /// checks that. It works while every display has a viewer.
+    #[arg(long, conflicts_with_all = ["snapshot", "send", "fetch", "all_displays", "display"])]
+    list_displays: bool,
+    /// For the DeskBridge window, which starts this viewer: report on
+    /// standard output in lines a program can read.
+    #[arg(long, hide = true)]
+    status_lines: bool,
     /// The host's password. Asked for if not given.
     #[arg(long, env = "DESKBRIDGE_PASSWORD", hide_env_values = true)]
     password: Option<String>,
@@ -144,11 +157,17 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
 
-    let addr = resolve(&args.host)?;
+    if args.find {
+        return find_hosts(&args);
+    }
+    let addr = resolve(args.host())?;
     let password = match &args.password {
         Some(p) => p.clone(),
         None => prompt_password()?,
     };
+    if args.list_displays {
+        return list_displays(addr, &password, &args);
+    }
     let transferring = args.fetch || !args.send.is_empty();
     let ask = Ask {
         display: args.display,
@@ -158,6 +177,9 @@ fn main() -> Result<()> {
     let conn = connect(addr, &password, ask)?;
     let welcome = &conn.welcome;
     log::info!("connected to {} ({}); the connection is encrypted", welcome.host_name, welcome.host_os);
+    if args.status_lines {
+        println!("connected\t{}\t{}", welcome.display, welcome.host_name);
+    }
     if welcome.displays.len() > 1 {
         let list: Vec<String> =
             welcome.displays.iter().map(|d| format!("{}: {} {}x{}", d.index, d.name, d.width, d.height)).collect();
@@ -210,7 +232,7 @@ fn start_companion(args: &Args, password: &str, index: u32) -> Option<std::proce
 
 /// The command line of the viewer that shows display `index` alongside this one.
 fn companion_args(args: &Args, index: u32) -> Vec<std::ffi::OsString> {
-    let mut out: Vec<std::ffi::OsString> = vec![args.host.clone().into(), "--display".into(), index.to_string().into()];
+    let mut out: Vec<std::ffi::OsString> = vec![args.host().into(), "--display".into(), index.to_string().into()];
     out.extend(["--no-audio", "--no-clipboard", "--no-files"].map(Into::into));
     let passed_on = [
         (args.view_only, "--view-only"),
@@ -229,10 +251,70 @@ fn companion_args(args: &Args, index: u32) -> Vec<std::ffi::OsString> {
     out
 }
 
-fn connect(addr: SocketAddr, password: &str, ask: Ask) -> Result<Connection> {
+impl Args {
+    /// The host's address as typed. Every mode but --find has one.
+    fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or_default()
+    }
+}
+
+/// `--find`: print the hosts that answer on this network.
+fn find_hosts(args: &Args) -> Result<()> {
+    let found = discovery::find(Duration::from_millis(1500), &[]);
+    if found.is_empty() {
+        bail!(
+            "no DeskBridge host answered on this network. Check that the host is running, and that both \
+             machines are on the same network; a host you know the address of can still be used directly"
+        );
+    }
+    for host in found {
+        if args.status_lines {
+            println!("host\t{}\t{}\t{}\t{}", host.addr, host.protocol, host.os, host.name);
+        } else {
+            let note = if host.usable() { "" } else { "  (another version of DeskBridge: update both sides)" };
+            println!("{:<21} {} ({}){note}", host.addr, host.name, host.os);
+        }
+    }
+    Ok(())
+}
+
+/// `--list-displays`: print what the host could show.
+fn list_displays(addr: SocketAddr, password: &str, args: &Args) -> Result<()> {
+    let stream = reach(addr)?;
+    let (mut reader, mut writer) = authenticate(&stream, password)?;
+    writer.send(&ViewerMsg::ListDisplays)?;
+    writer.flush()?;
+    let HostMsg::Displays { host_name, host_os, default, displays } =
+        reader.recv().context("the host did not list its displays")?
+    else {
+        bail!("unexpected answer from the host");
+    };
+    if args.status_lines {
+        println!("name\t{host_os}\t{host_name}");
+        for d in &displays {
+            let (main, shown) = (u8::from(d.main), u8::from(d.index == default));
+            println!("display\t{}\t{}\t{}\t{main}\t{shown}\t{}", d.index, d.width, d.height, d.name);
+        }
+        return Ok(());
+    }
+    println!("{host_name} ({host_os})");
+    for d in &displays {
+        let main = if d.main { " (main)" } else { "" };
+        let shown = if d.index == default && displays.len() > 1 { "  <- shown unless you ask for another" } else { "" };
+        println!("{}: {}, {}x{}{main}{shown}", d.index, d.name, d.width, d.height);
+    }
+    Ok(())
+}
+
+fn reach(addr: SocketAddr) -> Result<TcpStream> {
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .with_context(|| format!("cannot reach the host at {addr}; is deskbridge-host running there?"))?;
     stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+fn connect(addr: SocketAddr, password: &str, ask: Ask) -> Result<Connection> {
+    let stream = reach(addr)?;
     let (welcome, reader, writer) = handshake(&stream, password, ask)?;
     Ok(Connection { stream, reader, writer, welcome })
 }
@@ -376,7 +458,9 @@ fn prompt_password() -> Result<String> {
 
 /// Prove to each other that both sides know the password (without sending
 /// it), agree on session keys, and switch to the encrypted channel.
-fn handshake(stream: &TcpStream, password: &str, ask: Ask) -> Result<(Welcome, Reader, Writer)> {
+/// Prove to the host that this viewer knows the password, and check that
+/// the host does too. What follows is encrypted.
+fn authenticate(stream: &TcpStream, password: &str) -> Result<(Reader, Writer)> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = Vec::new();
     let greeting = read_msg(&mut &*stream, &mut buf).map_err(|e| {
@@ -408,10 +492,11 @@ fn handshake(stream: &TcpStream, password: &str, ask: Ask) -> Result<(Welcome, R
         HostHandshake::Challenge { .. } => bail!("unexpected reply from the host"),
     }
 
-    let (mut reader, mut writer) = keys.into_channel(
-        BufReader::with_capacity(1 << 20, stream.try_clone()?),
-        BufWriter::new(stream.try_clone()?),
-    );
+    Ok(keys.into_channel(BufReader::with_capacity(1 << 20, stream.try_clone()?), BufWriter::new(stream.try_clone()?)))
+}
+
+fn handshake(stream: &TcpStream, password: &str, ask: Ask) -> Result<(Welcome, Reader, Writer)> {
+    let (mut reader, mut writer) = authenticate(stream, password)?;
     let Ask { display, clipboard, files } = ask;
     writer.send(&ViewerMsg::Start { display, clipboard, files })?;
     writer.flush()?;
@@ -743,8 +828,8 @@ impl Link {
                     self.stats.rtt_us.store(rtt.max(1), Ordering::Relaxed);
                     continue;
                 }
-                // Both belong to the start of a session, which is over.
-                Ok(HostMsg::Welcome { .. } | HostMsg::Refused { .. }) => continue,
+                // These belong to the start of a connection, which is over.
+                Ok(HostMsg::Welcome { .. } | HostMsg::Refused { .. } | HostMsg::Displays { .. }) => continue,
                 Err(e) => return describe_loss(&e),
             };
             self.stats.updates.fetch_add(1, Ordering::Relaxed);

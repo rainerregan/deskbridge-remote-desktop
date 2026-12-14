@@ -37,3 +37,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace --locked
+      # The Mac's menu bar cannot be tried on a PC, so it is tried here: the
+      # app is put together as a release does it, and clicks through its own
+      # menu. What it found shows up as a notice on the run.
+      - name: Build the Mac app
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked -p deskbridge-host -p deskbridge-viewer
+          scripts/make-mac-app.sh target/debug/deskbridge-host "$RUNNER_TEMP"
+      - name: Click through the app's menu
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: |
+          DESKBRIDGE_CONFIG="$RUNNER_TEMP/deskbridge-check" "$RUNNER_TEMP/DeskBridge.app/Contents/MacOS/DeskBridge" \
+            --menu-bar --check --bind 127.0.0.1 --port 47991
+      - name: Find the host from a viewer
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: |
+          export DESKBRIDGE_PASSWORD="$(uuidgen)"
+          target/debug/deskbridge-host --bind 127.0.0.1 --port 47992 --view-only --no-audio --no-clipboard --no-files &
+          host=$!
+          sleep 3
+          found=$(target/debug/deskbridge-viewer --find | tr '\n' ' ')
+          shown=$(target/debug/deskbridge-viewer 127.0.0.1:47992 --list-displays | tr '\n' ' ')
+          kill "$host"
+          echo "::notice title=A viewer looking for a Mac host::found: $found; displays: $shown"

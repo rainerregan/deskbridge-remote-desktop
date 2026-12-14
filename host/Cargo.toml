@@ -1,16 +1,16 @@
 [package]
 name = "deskbridge-host"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Shares this machine's screen and accepts mouse/keyboard input from a DeskBridge viewer"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-deskbridge-clipboard = { version = "0.4.0", path = "../clipboard" }
-deskbridge-files = { version = "0.4.0", path = "../files" }
-deskbridge-protocol = { version = "0.4.0", path = "../protocol" }
-deskbridge-video = { version = "0.4.0", path = "../video" }
+deskbridge-clipboard = { version = "0.5.0", path = "../clipboard" }
+deskbridge-files = { version = "0.5.0", path = "../files" }
+deskbridge-protocol = { version = "0.5.0", path = "../protocol" }
+deskbridge-video = { version = "0.5.0", path = "../video" }
 enigo = "0.6.1"
 env_logger = "0.11.13"
 jpeg-encoder = "0.7.1"
@@ -28,8 +28,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Sound capture through ScreenCaptureKit, and software displays.
+# Sound capture through ScreenCaptureKit, software displays, and the menu bar.
 [target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.4"

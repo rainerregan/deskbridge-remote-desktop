@@ -1,0 +1,2 @@
+# Shell scripts run on the Mac: never give them Windows line endings.
+*.sh text eol=lf

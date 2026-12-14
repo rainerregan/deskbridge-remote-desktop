@@ -23,20 +23,20 @@ jobs:
           See and control your Mac from your Windows PC over your local network.
 
           **Downloads**
-          - \`deskbridge-macos.zip\`: host and viewer for macOS 13 (Ventura) or newer, Apple Silicon and Intel. The host runs on the Mac.
-          - \`deskbridge-windows.zip\`: host and viewer for 64-bit Windows 10 and 11. The viewer runs on the PC.
+          - \`deskbridge-macos.zip\`: the DeskBridge app for the menu bar, plus the host and viewer commands, for macOS 13 (Ventura) or newer, Apple Silicon and Intel.
+          - \`deskbridge-windows.zip\`: the DeskBridge window, plus the host and viewer commands, for 64-bit Windows 10 and 11.
 
           Use the same release on both machines. The README in each zip explains the setup.
 
-          **On the Mac**, download in Terminal, so macOS doesn't block the unsigned program:
+          **On the Mac**, download in Terminal, so macOS doesn't block the unsigned app:
 
               curl -LO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/deskbridge-macos.zip
               unzip deskbridge-macos.zip
-              DESKBRIDGE_PASSWORD='pick-a-password' ./deskbridge-macos/deskbridge-host
+              open deskbridge-macos/DeskBridge.app
 
-          Downloaded with a browser instead? Run \`xattr -dr com.apple.quarantine deskbridge-macos\` first.
+          DeskBridge appears in the menu bar. Its menu shows the address and the password, and asks for the two permissions it needs. Downloaded with a browser instead? Run \`xattr -dr com.apple.quarantine deskbridge-macos\` first.
 
-          **On the PC**, unzip and run \`deskbridge-viewer.exe\` from PowerShell with the address the host prints. If Windows says it protected your PC, choose More info, then Run anyway.
+          **On the PC**, unzip and open \`DeskBridge.exe\`. Pick your Mac in the list, type the password from the Mac's menu, and click Connect. If Windows says it protected your PC, choose More info, then Run anyway.
 
           These programs were built by GitHub Actions from this tag's source. They aren't signed.
           EOF
@@ -68,8 +68,15 @@ jobs:
               "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
             codesign --force --sign - "deskbridge-macos/$bin"
           done
+          scripts/make-mac-app.sh deskbridge-macos/deskbridge-host deskbridge-macos
           cp README.md deskbridge-macos/
-          zip -r deskbridge-macos.zip deskbridge-macos
+      - name: Click through the app's menu
+        timeout-minutes: 3
+        run: |
+          DESKBRIDGE_CONFIG="$RUNNER_TEMP/deskbridge-check" deskbridge-macos/DeskBridge.app/Contents/MacOS/DeskBridge \
+            --menu-bar --check --bind 127.0.0.1 --port 47991
+      - name: Zip
+        run: zip -r -y deskbridge-macos.zip deskbridge-macos
       - name: Upload
         run: gh release upload "$GITHUB_REF_NAME" deskbridge-macos.zip --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -91,6 +98,7 @@ jobs:
         run: |
           New-Item -ItemType Directory deskbridge-windows | Out-Null
           Copy-Item target/release/deskbridge-host.exe, target/release/deskbridge-viewer.exe, README.md deskbridge-windows/
+          Copy-Item target/release/deskbridge.exe deskbridge-windows/DeskBridge.exe
           Compress-Archive deskbridge-windows deskbridge-windows.zip
       - name: Upload
         shell: bash

@@ -9,6 +9,7 @@ mod audio;
 mod encode;
 mod input;
 mod keymap;
+mod menubar;
 mod virtual_display;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use deskbridge_files::{Config, Direction, Event, Transfers, files_text, names_text, size_text};
+use deskbridge_protocol::discovery::{self, DISCOVERY_PORT};
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter, SessionKeys};
 use deskbridge_protocol::{
     AudioChunk, ClipboardData, DEFAULT_PORT, DISPLAY_WAIT, DisplayInfo, FrameUpdate, HostHandshake, HostMsg,
@@ -37,7 +39,7 @@ use input::{DisplayArea, Injector};
 use virtual_display::VirtualDisplay;
 
 /// Share this machine's screen with a DeskBridge viewer on your network.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(version)]
 struct Args {
     /// Address to listen on. 0.0.0.0 accepts connections from your whole network.
@@ -97,9 +99,25 @@ struct Args {
     /// Lines scrolled per mouse-wheel notch. Defaults to 3 on macOS, 1 on Windows.
     #[arg(long)]
     scroll_speed: Option<f32>,
+    /// Don't answer viewers that look for hosts on the network. They can
+    /// still connect by address.
+    #[arg(long)]
+    no_discovery: bool,
+    /// Run in the Mac's menu bar instead of a terminal: the host stays
+    /// ready, and its icon shows the address and password. The DeskBridge
+    /// app does this by itself.
+    #[arg(long)]
+    menu_bar: bool,
+    /// With --menu-bar: build the menu, report it, and exit (for testing).
+    #[arg(long, hide = true, requires = "menu_bar")]
+    check: bool,
     /// Send a scrolling test page instead of the screen (for testing).
     #[arg(long, hide = true)]
     test_pattern: bool,
+    /// Write the app's icon into FOLDER in every size a Mac app needs, and
+    /// exit (for packaging).
+    #[arg(long, hide = true, value_name = "FOLDER")]
+    write_icons: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
@@ -144,8 +162,19 @@ fn send(writer: &Mutex<Writer>, msg: &HostMsg) -> io::Result<()> {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    // An app has no terminal to write its log to.
+    #[cfg(target_os = "macos")]
+    if !args.check
+        && let Some(file) = menubar::log_file()
+    {
+        logger.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    logger.init();
+    if let Some(folder) = &args.write_icons {
+        return write_icons(folder);
+    }
 
     #[cfg(windows)]
     unsafe {
@@ -156,6 +185,39 @@ fn main() -> Result<()> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    #[cfg(target_os = "macos")]
+    if args.menu_bar || (menubar::started_as_an_app() && !args.list_displays) {
+        return menubar::run(args);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if args.menu_bar {
+        bail!("only a Mac has a menu bar; start the host without --menu-bar");
+    }
+    run_in_terminal(args)
+}
+
+/// The sizes of a Mac app's icon, under the names `iconutil` expects.
+fn icon_files() -> Vec<(String, u32)> {
+    let mut files = Vec::new();
+    for points in [16, 32, 128, 256, 512] {
+        files.push((format!("icon_{points}x{points}.png"), points));
+        files.push((format!("icon_{points}x{points}@2x.png"), points * 2));
+    }
+    files
+}
+
+fn write_icons(folder: &std::path::Path) -> Result<()> {
+    use deskbridge_protocol::icon::{Look, png};
+    std::fs::create_dir_all(folder).with_context(|| format!("cannot make {}", folder.display()))?;
+    for (name, pixels) in icon_files() {
+        let path = folder.join(name);
+        std::fs::write(&path, png(pixels, Look::Colour)).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The host as a command: print how to connect, then serve until stopped.
+fn run_in_terminal(args: Args) -> Result<()> {
     // Software displays stay until the host exits.
     let mut software = Vec::new();
     for (&(width, height), number) in args.virtual_display.iter().zip(1..) {
@@ -186,7 +248,7 @@ fn main() -> Result<()> {
     let listener = TcpListener::bind((args.bind, args.port))
         .with_context(|| format!("cannot listen on {}:{}", args.bind, args.port))?;
     let lan_ip = if args.bind.is_unspecified() {
-        lan_ip().map_or_else(|| "<this machine's IP>".to_string(), |ip| ip.to_string())
+        discovery::lan_ip().map_or_else(|| "<this machine's IP>".to_string(), |ip| ip.to_string())
     } else {
         args.bind.to_string()
     };
@@ -212,8 +274,131 @@ fn main() -> Result<()> {
     }
     println!();
 
-    let args = Arc::new(args);
-    let seats = Arc::new(Seats::default());
+    answer_discovery(&args);
+    let hub = Arc::new(Hub::new(args, password, || {}));
+    accept_viewers(&listener, &hub);
+    Ok(())
+}
+
+/// What the thread that accepts viewers, the sessions, and whatever
+/// controls the host (the menu bar on a Mac) have in common.
+struct Hub {
+    /// The options and password the next viewer is served with. Sessions
+    /// keep those they started with.
+    options: Mutex<Arc<Args>>,
+    password: Mutex<String>,
+    seats: Seats,
+    viewers: Mutex<Vec<Viewer>>,
+    next_viewer: AtomicU64,
+    /// Called when a viewer comes or goes.
+    on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+/// A viewer that is being served.
+struct Viewer {
+    id: u64,
+    display: u32,
+    peer: String,
+    /// Its connection, to hang up on it.
+    stream: TcpStream,
+}
+
+/// Takes its viewer off the hub's list when the session ends.
+struct Serving<'a> {
+    hub: &'a Hub,
+    id: u64,
+}
+
+impl Hub {
+    fn new(args: Args, password: String, on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            options: Mutex::new(Arc::new(args)),
+            password: Mutex::new(password),
+            seats: Seats::default(),
+            viewers: Mutex::default(),
+            next_viewer: AtomicU64::new(1),
+            on_change: Box::new(on_change),
+        }
+    }
+
+    fn options(&self) -> Arc<Args> {
+        self.options.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn password(&self) -> String {
+        self.password.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Serve the next viewers with other options, or another password.
+    /// Viewers that are connected are dropped: they come back by themselves
+    /// and get what was set here (or are asked for the new password).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn change(&self, options: Option<Args>, password: Option<String>) {
+        if let Some(options) = options {
+            *self.options.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(options);
+        }
+        if let Some(password) = password {
+            *self.password.lock().unwrap_or_else(PoisonError::into_inner) = password;
+        }
+        self.hang_up();
+    }
+
+    /// End every session. The viewers reconnect unless told otherwise.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn hang_up(&self) {
+        for viewer in self.viewers.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            let _ = viewer.stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The viewers being served: each one's display and address.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn viewers(&self) -> Vec<(u32, String)> {
+        let viewers = self.viewers.lock().unwrap_or_else(PoisonError::into_inner);
+        viewers.iter().map(|viewer| (viewer.display, viewer.peer.clone())).collect()
+    }
+
+    fn serving(&self, display: u32, peer: &str, stream: &TcpStream) -> io::Result<Serving<'_>> {
+        let id = self.next_viewer.fetch_add(1, Ordering::Relaxed);
+        let viewer = Viewer { id, display, peer: peer.to_string(), stream: stream.try_clone()? };
+        self.viewers.lock().unwrap_or_else(PoisonError::into_inner).push(viewer);
+        (self.on_change)();
+        Ok(Serving { hub: self, id })
+    }
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.hub.viewers.lock().unwrap_or_else(PoisonError::into_inner).retain(|viewer| viewer.id != self.id);
+        (self.hub.on_change)();
+    }
+}
+
+/// Tell viewers that look for hosts on the network that this one is here.
+fn answer_discovery(args: &Args) {
+    if args.no_discovery {
+        return;
+    }
+    let socket = match UdpSocket::bind((args.bind, DISCOVERY_PORT)) {
+        Ok(socket) => socket,
+        Err(e) => {
+            log::info!("viewers have to be given this host's address: it cannot answer their search ({e})");
+            return;
+        }
+    };
+    let (name, port) = (host_name(), args.port);
+    let answer = move || {
+        if let Err(e) = discovery::answer_questions(&socket, &name, std::env::consts::OS, port) {
+            log::warn!("stopped answering viewers' searches: {e}");
+        }
+    };
+    if let Err(e) = thread::Builder::new().name("discovery".into()).spawn(answer) {
+        log::warn!("cannot answer viewers' searches: {e}");
+    }
+}
+
+/// Serve every viewer that connects, for as long as the host runs.
+fn accept_viewers(listener: &TcpListener, hub: &Arc<Hub>) {
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
@@ -226,20 +411,29 @@ fn main() -> Result<()> {
         log::info!("connection from {peer}");
         // Viewers are greeted one at a time, which keeps password guessing
         // slow. After that each display's viewer has its own thread.
-        let session = match greet(stream, &args, &password) {
-            Ok(session) => session,
+        let args = hub.options();
+        let session = match greet(stream, &args, &hub.password()) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                log::info!("told {peer} which displays there are");
+                continue;
+            }
             Err(e) => {
                 log::warn!("turned {peer} away: {e:#}");
                 continue;
             }
         };
-        let (args, seats) = (args.clone(), seats.clone());
+        let hub = hub.clone();
         let serve = move || {
             let display = session.display;
-            let Some(_seat) = seats.take(session.display_id, DISPLAY_WAIT) else {
+            let Some(_seat) = hub.seats.take(session.display_id, DISPLAY_WAIT) else {
                 log::info!("display {display} still has a viewer; turned {peer} away");
                 session.turn_away(format!("display {display} already has a viewer"), true);
                 return;
+            };
+            let _serving = match hub.serving(display, &peer, &session.stream) {
+                Ok(serving) => serving,
+                Err(e) => return log::warn!("cannot serve {peer}: {e}"),
             };
             match run_session(session, &args) {
                 Ok(()) => log::info!("{peer} disconnected from display {display}"),
@@ -250,7 +444,6 @@ fn main() -> Result<()> {
             log::warn!("cannot start a session: {e}");
         }
     }
-    Ok(())
 }
 
 /// Parses a display size such as `2560x1440`.
@@ -339,17 +532,27 @@ impl Session {
     }
 }
 
-/// Authenticate a new connection and find the display it asks for.
-fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Session> {
+/// Authenticate a new connection and find the display it asks for. `None`
+/// is a viewer that only asked which displays there are, and got its answer.
+fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Option<Session>> {
     stream.set_nodelay(true)?;
     let keys = authenticate(&stream, password)?;
-    let (mut reader, writer) = keys.into_channel(
+    let (mut reader, mut writer) = keys.into_channel(
         BufReader::new(stream.try_clone()?),
         BufWriter::with_capacity(1 << 20, stream.try_clone()?),
     );
-    let ViewerMsg::Start { display, clipboard, files } = reader.recv().context("the viewer did not say what to show")?
-    else {
-        bail!("the viewer did not start by saying what to show");
+    let (display, clipboard, files) = match reader.recv().context("the viewer did not say what to show")? {
+        ViewerMsg::Start { display, clipboard, files } => (display, clipboard, files),
+        ViewerMsg::ListDisplays => {
+            let monitors = Monitor::all().context("cannot list displays")?;
+            let default = default_display(args, &monitors).unwrap_or(0) as u32;
+            let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index)).collect();
+            let host_os = std::env::consts::OS.to_string();
+            writer.send(&HostMsg::Displays { host_name: host_name(), host_os, default, displays })?;
+            writer.flush()?;
+            return Ok(None);
+        }
+        _ => bail!("the viewer did not start by saying what to show"),
     };
     let chosen = Monitor::all().context("cannot list displays").and_then(|monitors| {
         let index = match display {
@@ -365,7 +568,7 @@ fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Session> {
     match chosen {
         Ok((display, display_id, displays)) => {
             (session.display, session.display_id, session.displays) = (display, display_id, displays);
-            Ok(session)
+            Ok(Some(session))
         }
         Err(e) => {
             session.turn_away(format!("{e:#}"), false);
@@ -657,8 +860,8 @@ fn input_loop(
                 }
                 shared.video.store(h264, Ordering::Release);
             }
-            // Only a session's first message, which greet() has taken.
-            Ok(ViewerMsg::Start { .. }) => {}
+            // Only ever a connection's first message, which greet() has taken.
+            Ok(ViewerMsg::Start { .. } | ViewerMsg::ListDisplays) => {}
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 log::warn!(
                     "the viewer went silent for {} s (its PC may have gone to sleep or lost its network)",
@@ -994,13 +1197,6 @@ fn random_password() -> String {
 
 /// The address other machines on the LAN reach us at. Connecting a UDP
 /// socket sends nothing; it only makes the OS pick the outgoing interface.
-fn lan_ip() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?; // TEST-NET-1, never routed to anyone
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_unspecified()).then_some(ip)
-}
-
 fn host_name() -> String {
     #[cfg(target_os = "macos")]
     let output = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output();
@@ -1053,6 +1249,14 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(5), "it did not wait out its patience");
         // The waiting viewer's seat was given back when its thread ended.
         assert!(seats.take(7, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn the_app_icon_comes_in_every_size_a_mac_wants() {
+        let files = icon_files();
+        assert_eq!(files.len(), 10);
+        assert!(files.contains(&("icon_16x16.png".to_string(), 16)));
+        assert!(files.contains(&("icon_512x512@2x.png".to_string(), 1024)));
     }
 
     #[test]
