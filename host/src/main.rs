@@ -122,14 +122,18 @@ struct Args {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 enum Resolution {
-    /// The point size while the viewer window is small, every pixel once
-    /// it's large enough to show them.
+    /// The point size while the viewer window shows the screen no bigger
+    /// than that, every pixel once it shows it bigger.
     Auto,
     /// The display's size in points: a quarter of the pixels on Retina.
     Points,
     /// Every physical pixel: sharpest, but 4x the data on Retina.
     Native,
 }
+
+/// The size in points of the `--test-pattern` page: a 14-inch MacBook Pro
+/// screen, which has twice as many pixels each way.
+const TEST_PAGE: (u32, u32) = (1512, 982);
 
 /// Frames the host may send ahead of the viewer's acks. Keeping this small
 /// stops a slow link from building up seconds of stale frames.
@@ -546,7 +550,7 @@ fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Option<Sessio
         ViewerMsg::ListDisplays => {
             let monitors = Monitor::all().context("cannot list displays")?;
             let default = default_display(args, &monitors).unwrap_or(0) as u32;
-            let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index)).collect();
+            let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index, args)).collect();
             let host_os = std::env::consts::OS.to_string();
             writer.send(&HostMsg::Displays { host_name: host_name(), host_os, default, displays })?;
             writer.flush()?;
@@ -560,7 +564,7 @@ fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Option<Sessio
             None => default_display(args, &monitors)?,
         };
         let monitor = monitors.get(index).ok_or_else(|| no_such_display(index, monitors.len()))?;
-        let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index)).collect();
+        let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index, args)).collect();
         Ok((index as u32, monitor.id()?, displays))
     });
     let mut session =
@@ -577,14 +581,33 @@ fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Option<Sessio
     }
 }
 
-fn display_info(m: &Monitor, index: u32) -> DisplayInfo {
+/// What a viewer is told about a display. With `--test-pattern` every
+/// display is the test page.
+fn display_info(m: &Monitor, index: u32, args: &Args) -> DisplayInfo {
+    let (width, height, scale) = if args.test_pattern {
+        (TEST_PAGE.0, TEST_PAGE.1, 2.0)
+    } else {
+        // Only a Mac captures at a size other than the display's pixels.
+        let scale = if cfg!(target_os = "macos") { m.scale_factor().unwrap_or(1.0) } else { 1.0 };
+        (m.width().unwrap_or(0), m.height().unwrap_or(0), scale)
+    };
+    let (pixel_width, pixel_height) = pixel_size((width, height), scale, args.resolution);
     DisplayInfo {
         index,
         name: m.friendly_name().or_else(|_| m.name()).unwrap_or_else(|_| "display".into()),
-        width: m.width().unwrap_or(0),
-        height: m.height().unwrap_or(0),
+        width,
+        height,
+        pixel_width,
+        pixel_height,
         main: m.is_primary().unwrap_or(false),
     }
+}
+
+/// The most pixels the host sends of a display of `points` at `scale`.
+fn pixel_size(points: (u32, u32), scale: f32, resolution: Resolution) -> (u32, u32) {
+    let scale = if resolution == Resolution::Points { 1.0 } else { f64::from(scale.max(1.0)) };
+    let pixels = |points: u32| (f64::from(points) * scale).round() as u32;
+    (pixels(points.0), pixels(points.1))
 }
 
 /// State the capture loop and the input thread share.
@@ -889,19 +912,21 @@ fn stream_screen(
     clipboard: &Receiver<ClipboardData>,
 ) -> Result<()> {
     let pool = FrameBufferPool::new(3);
-    let points = (monitor.width()?, monitor.height()?);
+    let points = if args.test_pattern { TEST_PAGE } else { (monitor.width()?, monitor.height()?) };
     // Only macOS captures at a Retina display's point size; elsewhere, and
-    // on a non-Retina display, there is just the one size.
+    // on a non-Retina display, there is just the one size. The test page
+    // acts like a Retina display.
     let can_switch = args.resolution == Resolution::Auto
-        && cfg!(target_os = "macos")
-        && monitor.scale_factor().unwrap_or(1.0) > 1.0
-        && !args.test_pattern;
-    let mut size = if args.resolution == Resolution::Native { OutputSize::Native } else { OutputSize::Logical };
-    let mut capture = if args.test_pattern {
-        Capture::Pattern(TestPattern::start(args.fps, args.resolution == Resolution::Points))
-    } else {
-        start_capture(monitor, args.fps, size, &pool)?
+        && (args.test_pattern || (cfg!(target_os = "macos") && monitor.scale_factor().unwrap_or(1.0) > 1.0));
+    let start = |size: OutputSize| -> Result<Capture> {
+        if args.test_pattern {
+            Ok(Capture::Pattern(TestPattern::start(args.fps, size == OutputSize::Logical)))
+        } else {
+            start_capture(monitor, args.fps, size, &pool)
+        }
     };
+    let mut size = if args.resolution == Resolution::Native { OutputSize::Native } else { OutputSize::Logical };
+    let mut capture = start(size)?;
     let _awake = KeepAwake::start();
 
     let video = VideoOptions { fps: args.fps, bitrate: args.bitrate.map(|mbit| mbit.saturating_mul(1_000_000)) };
@@ -925,7 +950,7 @@ fn stream_screen(
             let wanted = wanted_size(size, viewport, points);
             if wanted != size {
                 capture.stop();
-                (capture, size) = match start_capture(monitor, args.fps, wanted, &pool) {
+                (capture, size) = match start(wanted) {
                     Ok(capture) => {
                         let detail = if wanted == OutputSize::Native { "every pixel" } else { "the point size" };
                         log::info!("the viewer window is {}x{}: sending {detail}", viewport.0, viewport.1);
@@ -934,7 +959,7 @@ fn stream_screen(
                     Err(e) => {
                         log::warn!("cannot change the capture size, keeping it: {e:#}");
                         shared.viewport.store(0, Ordering::Release); // don't retry until the window changes
-                        (start_capture(monitor, args.fps, size, &pool)?, size)
+                        (start(size)?, size)
                     }
                 };
             }
@@ -1023,7 +1048,7 @@ struct TestPattern {
 
 impl TestPattern {
     fn start(fps: u32, points: bool) -> Self {
-        let (width, height, scale) = if points { (1512u32, 982u32, 1u32) } else { (3024, 1964, 2) };
+        let (width, height, scale) = if points { (TEST_PAGE.0, TEST_PAGE.1, 1) } else { (TEST_PAGE.0 * 2, TEST_PAGE.1 * 2, 2) };
         let (tx, frames) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -1091,18 +1116,19 @@ fn start_capture(monitor: &Monitor, fps: u32, size: OutputSize, pool: &FrameBuff
 }
 
 /// The capture size for a viewer window of `viewport` pixels showing a
-/// display that is `points` in size. Every pixel is worth sending once the
-/// window shows the screen well above its point size. The gap between the
-/// two thresholds keeps a window resized near the line from restarting
-/// capture over and over.
+/// display that is `points` in size. Every pixel is worth sending as soon
+/// as the window shows the screen bigger than its point size: stretching
+/// the point size blurs it, while shrinking every pixel keeps it sharp. The
+/// gap between the two thresholds keeps a window resized near the line from
+/// restarting capture over and over.
 fn wanted_size(current: OutputSize, viewport: (u32, u32), points: (u32, u32)) -> OutputSize {
     if points.0 == 0 || points.1 == 0 {
         return current;
     }
     let zoom = (f64::from(viewport.0) / f64::from(points.0)).min(f64::from(viewport.1) / f64::from(points.1));
     match current {
-        OutputSize::Logical if zoom > 1.25 => OutputSize::Native,
-        OutputSize::Native if zoom < 1.1 => OutputSize::Logical,
+        OutputSize::Logical if zoom > 1.02 => OutputSize::Native,
+        OutputSize::Native if zoom < 0.95 => OutputSize::Logical,
         other => other,
     }
 }
@@ -1215,19 +1241,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_windows_get_every_pixel_and_small_ones_the_point_size() {
-        let points = (1512, 982); // a 14-inch MacBook Pro
+    fn windows_bigger_than_the_point_size_get_every_pixel() {
+        let points = TEST_PAGE; // a 14-inch MacBook Pro
         // Shown 1:1, or smaller: the point size is plenty.
         assert_eq!(wanted_size(OutputSize::Logical, (1512, 982), points), OutputSize::Logical);
         assert_eq!(wanted_size(OutputSize::Native, (1200, 800), points), OutputSize::Logical);
+        // The window a viewer opens on a 1440p monitor (zoom 1.25): every pixel.
+        assert_eq!(wanted_size(OutputSize::Logical, (1885, 1224), points), OutputSize::Native);
         // Fullscreen on a 1440p monitor (zoom 1.47): every pixel.
         assert_eq!(wanted_size(OutputSize::Logical, (2560, 1440), points), OutputSize::Native);
         // A wide window is limited by its height.
-        assert_eq!(wanted_size(OutputSize::Logical, (3840, 1100), points), OutputSize::Logical);
+        assert_eq!(wanted_size(OutputSize::Logical, (3840, 990), points), OutputSize::Logical);
         // Between the thresholds, nothing changes either way.
-        assert_eq!(wanted_size(OutputSize::Logical, (1780, 1160), points), OutputSize::Logical);
-        assert_eq!(wanted_size(OutputSize::Native, (1780, 1160), points), OutputSize::Native);
+        assert_eq!(wanted_size(OutputSize::Logical, (1500, 975), points), OutputSize::Logical);
+        assert_eq!(wanted_size(OutputSize::Native, (1500, 975), points), OutputSize::Native);
         assert_eq!(wanted_size(OutputSize::Native, (0, 0), (0, 0)), OutputSize::Native);
+    }
+
+    #[test]
+    fn viewers_are_told_how_many_pixels_a_display_has() {
+        // A Retina display, unless the host was told to send points only.
+        assert_eq!(pixel_size((1512, 982), 2.0, Resolution::Auto), (3024, 1964));
+        assert_eq!(pixel_size((1512, 982), 2.0, Resolution::Native), (3024, 1964));
+        assert_eq!(pixel_size((1512, 982), 2.0, Resolution::Points), (1512, 982));
+        // An ordinary display, or a software one.
+        assert_eq!(pixel_size((2560, 1440), 1.0, Resolution::Auto), (2560, 1440));
+        assert_eq!(pixel_size((2560, 1440), 0.0, Resolution::Auto), (2560, 1440));
     }
 
     #[test]

@@ -119,6 +119,12 @@ struct Welcome {
 }
 
 impl Welcome {
+    /// The most pixels the host sends of the display shown, if it said.
+    fn pixels(&self) -> Option<(u32, u32)> {
+        let shown = self.displays.iter().find(|d| d.index == self.display)?;
+        Some((shown.pixel_width, shown.pixel_height)).filter(|&(w, h)| w > 0 && h > 0)
+    }
+
     /// "display 1", for window titles; empty when the host has only one.
     fn display_label(&self) -> String {
         if self.displays.len() > 1 { format!("display {}", self.display) } else { String::new() }
@@ -301,7 +307,12 @@ fn list_displays(addr: SocketAddr, password: &str, args: &Args) -> Result<()> {
     for d in &displays {
         let main = if d.main { " (main)" } else { "" };
         let shown = if d.index == default && displays.len() > 1 { "  <- shown unless you ask for another" } else { "" };
-        println!("{}: {}, {}x{}{main}{shown}", d.index, d.name, d.width, d.height);
+        let pixels = if (d.pixel_width, d.pixel_height) == (d.width, d.height) {
+            String::new()
+        } else {
+            format!(" ({}x{} pixels)", d.pixel_width, d.pixel_height)
+        };
+        println!("{}: {}, {}x{}{pixels}{main}{shown}", d.index, d.name, d.width, d.height);
     }
     Ok(())
 }
@@ -659,6 +670,7 @@ fn run_window(first: Connection, addr: SocketAddr, password: String, ask: Ask, a
     let options = Options {
         host_name: first.welcome.host_name.clone(),
         display: first.welcome.display_label(),
+        pixels: first.welcome.pixels(),
         view_only: args.view_only,
         swap_ctrl_cmd: first.welcome.host_os == "macos" && !args.no_swap_ctrl_cmd,
         grab_win_key: !args.local_win_key,
@@ -959,11 +971,23 @@ mod tests {
 
     #[test]
     fn the_title_names_the_display_only_when_there_are_several() {
-        let display = |index| DisplayInfo { index, name: "Display".into(), width: 1920, height: 1080, main: index == 0 };
+        let display = |index| DisplayInfo {
+            index,
+            name: "Display".into(),
+            width: 1920,
+            height: 1080,
+            pixel_width: 1920 * (index + 1),
+            pixel_height: 1080 * (index + 1),
+            main: index == 0,
+        };
         let mut welcome = Welcome { host_name: "mac".into(), host_os: "macos".into(), display: 0, displays: vec![display(0)] };
         assert_eq!(welcome.display_label(), "");
+        assert_eq!(welcome.pixels(), Some((1920, 1080)));
         welcome.displays.push(display(1));
         welcome.display = 1;
         assert_eq!(welcome.display_label(), "display 1");
+        assert_eq!(welcome.pixels(), Some((3840, 2160)));
+        welcome.display = 7;
+        assert_eq!(welcome.pixels(), None);
     }
 }

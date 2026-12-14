@@ -122,6 +122,11 @@ pub struct DisplayInfo {
     /// The size in points (pixels on anything but a Retina display).
     pub width: u32,
     pub height: u32,
+    /// The most pixels the host sends of it: twice the points each way on a
+    /// Retina display, unless the host only sends points. A viewer sizes its
+    /// window by this.
+    pub pixel_width: u32,
+    pub pixel_height: u32,
     /// The host's main display.
     pub main: bool,
 }
@@ -439,7 +444,15 @@ mod tests {
         assert!(h264);
 
         wire.clear();
-        let second = DisplayInfo { index: 1, name: "DeskBridge".into(), width: 2560, height: 1440, main: false };
+        let second = DisplayInfo {
+            index: 1,
+            name: "DeskBridge".into(),
+            width: 2560,
+            height: 1440,
+            pixel_width: 2560,
+            pixel_height: 1440,
+            main: false,
+        };
         write_msg(&mut wire, &ViewerMsg::Start { display: Some(1), clipboard: false, files: true }).unwrap();
         let welcome =
             HostMsg::Welcome { host_name: "mac".into(), host_os: "macos".into(), display: 1, displays: vec![second.clone()] };
@@ -454,7 +467,15 @@ mod tests {
         assert_eq!((reason.as_str(), try_again), ("there is no display 4", false));
 
         wire.clear();
-        let only = DisplayInfo { index: 0, name: "Built-in".into(), width: 1512, height: 982, main: true };
+        let only = DisplayInfo {
+            index: 0,
+            name: "Built-in".into(),
+            width: 1512,
+            height: 982,
+            pixel_width: 3024,
+            pixel_height: 1964,
+            main: true,
+        };
         write_msg(&mut wire, &ViewerMsg::ListDisplays).unwrap();
         let list = HostMsg::Displays { host_name: "mac".into(), host_os: "macos".into(), default: 0, displays: vec![only.clone()] };
         write_msg(&mut wire, &list).unwrap();

@@ -69,6 +69,9 @@ pub struct Options {
     /// Which of the host's displays this window shows, for the title: empty
     /// when the host has only one.
     pub display: String,
+    /// The most pixels the host sends of this display. The window opens at
+    /// that size, or as much of it as fits.
+    pub pixels: Option<(u32, u32)>,
     pub view_only: bool,
     pub swap_ctrl_cmd: bool,
     /// Send Windows-key shortcuts to the host while the window is in front.
@@ -286,29 +289,42 @@ impl App {
         let _ = self.tx.send(ViewerMsg::Viewport { width: size.width, height: size.height });
     }
 
-    /// On the first frame, size the window to show the host 1:1 if it fits.
+    /// Once the host's size is known, make the window as big as the host's
+    /// pixels, or as much of that as fits on the monitor. A Retina Mac then
+    /// sends every pixel from the start, instead of its point size.
     fn fit_window_to_host(&mut self) {
         if self.sized_to_host {
             return;
         }
-        let (w, h) = {
+        let pixels = self.options.pixels.unwrap_or_else(|| {
             let screen = self.screen.lock().unwrap();
             (screen.width, screen.height)
-        };
+        });
         let Some(window) = &self.window else { return };
-        if w == 0 || h == 0 {
+        if pixels.0 == 0 || pixels.1 == 0 {
             return;
         }
         self.sized_to_host = true;
         let Some(monitor) = window.current_monitor() else { return };
         let room = monitor.size();
-        let scale = (f64::from(room.width) * 0.9 / f64::from(w))
-            .min(f64::from(room.height) * 0.85 / f64::from(h))
-            .min(1.0);
-        let _ = window.request_inner_size(PhysicalSize::new(
-            (f64::from(w) * scale).round() as u32,
-            (f64::from(h) * scale).round() as u32,
-        ));
+        let (width, height) = window_size(pixels, (room.width, room.height));
+        // The frame around the inside: title bar and borders.
+        let (inner, outer) = (window.inner_size(), window.outer_size());
+        let frame = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
+        let _ = window.request_inner_size(PhysicalSize::new(width, height));
+        // A window that grew may now run off the monitor, behind the taskbar.
+        if let Ok(at) = window.outer_position() {
+            let monitor_at = monitor.position();
+            let (x, y) = keep_on_monitor(
+                (at.x, at.y),
+                (width + frame.0, height + frame.1),
+                (monitor_at.x, monitor_at.y),
+                (room.width, room.height),
+            );
+            if (x, y) != (at.x, at.y) {
+                window.set_outer_position(PhysicalPosition::new(x, y));
+            }
+        }
     }
 
     fn redraw(&mut self) {
@@ -570,6 +586,36 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// The window for a host display of `pixels`, on a monitor of `room`: as big
+/// as the display's pixels (no point stretching them), or as much of that as
+/// leaves room around it.
+fn window_size(pixels: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    let scale = (f64::from(room.0) * 0.9 / f64::from(pixels.0))
+        .min(f64::from(room.1) * 0.85 / f64::from(pixels.1))
+        .min(1.0);
+    ((f64::from(pixels.0) * scale).round() as u32, (f64::from(pixels.1) * scale).round() as u32)
+}
+
+/// Where to put a window of `size` (frame included) that is at `at`, so
+/// it stays on the monitor at `monitor_at` of `room`. The bottom twentieth
+/// is left free for the taskbar.
+fn keep_on_monitor(at: (i32, i32), size: (u32, u32), monitor_at: (i32, i32), room: (u32, u32)) -> (i32, i32) {
+    let usable_height = room.1 - room.1 / 20;
+    let fit = |at: i32, size: u32, start: i32, room: u32| {
+        let last = start + i32::try_from(room.saturating_sub(size)).unwrap_or(0);
+        at.min(last).max(start)
+    };
+    (fit(at.0, size.0, monitor_at.0, room.0), fit(at.1, size.1, monitor_at.1, usable_height))
+}
+
+/// How to scale an image `from` pixels wide to `to` pixels wide. Lanczos
+/// keeps shrunken text sharpest; enlarging, it would ring around letters,
+/// so Catmull-Rom does that. Several threads share the work: on a desktop
+/// PC a Retina screen takes 4 to 8 ms either way.
+fn filter(from: u32, to: u32) -> FilterType {
+    if to < from { FilterType::Lanczos3 } else { FilterType::CatmullRom }
+}
+
 /// Scales the host image to the window, caching the result until either changes.
 struct Scaler {
     resizer: Resizer,
@@ -591,13 +637,47 @@ impl Scaler {
             let mut dst = Image::from_slice_u8(w, h, bytemuck::cast_slice_mut(&mut self.out), PixelType::U8x4)
                 .expect("output buffer matches its size");
             // The fourth byte is padding, not alpha.
-            let options =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+            let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter(screen.width, w))).use_alpha(false);
             if let Err(e) = self.resizer.resize(&src, &mut dst, &options) {
                 log::warn!("cannot scale the image: {e}");
             }
             self.key = key;
         }
         &self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_opens_as_big_as_the_hosts_pixels_allow() {
+        // A Retina MacBook (3024x1964 pixels) on a 1440p monitor: bigger
+        // than its 1512x982 points, so the host sends every pixel.
+        assert_eq!(window_size((3024, 1964), (2560, 1440)), (1885, 1224));
+        assert_eq!(window_size((3024, 1964), (1920, 1080)), (1413, 918));
+        // An ordinary 1080p display fits as it is: never stretched.
+        assert_eq!(window_size((1920, 1080), (2560, 1440)), (1920, 1080));
+        assert_eq!(window_size((1920, 1080), (3440, 1440)), (1920, 1080));
+    }
+
+    #[test]
+    fn a_window_that_grew_is_moved_back_onto_its_monitor() {
+        let (monitor_at, room) = ((0, 0), (2560, 1440));
+        // Where Windows put it, 1885x1224 inside plus its frame would run
+        // off the bottom: it moves up, as little as it can.
+        assert_eq!(keep_on_monitor((242, 265), (1901, 1263), monitor_at, room), (242, 105));
+        // One that fits stays where it is.
+        assert_eq!(keep_on_monitor((242, 100), (1528, 1021), monitor_at, room), (242, 100));
+        // A monitor to the left of the main one, and a window too big for it.
+        assert_eq!(keep_on_monitor((-500, 40), (3000, 2000), (-2560, 0), room), (-2560, 0));
+        assert_eq!(keep_on_monitor((-100, 40), (1901, 1263), (-2560, 0), room), (-1901, 40));
+    }
+
+    #[test]
+    fn shrinking_and_enlarging_use_different_filters() {
+        assert_eq!(filter(3024, 1885), FilterType::Lanczos3);
+        assert_eq!(filter(1512, 1885), FilterType::CatmullRom);
     }
 }

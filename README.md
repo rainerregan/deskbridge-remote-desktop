@@ -200,8 +200,11 @@ that host's displays.
 
 ## Using it
 
-- The window opens at the Mac's size (shrunk to fit if needed). Resize it
-  freely; the image scales and keeps its aspect ratio.
+- The window opens as big as the Mac's screen has pixels, or as much of
+  that as fits on the monitor. Resize it freely; the image scales and keeps
+  its aspect ratio. For a picture with no scaling at all, see
+  [A second monitor](#a-second-monitor): a software display the size of your
+  PC monitor, shown fullscreen, is pixel for pixel.
 - **Ctrl+Alt+Enter** toggles fullscreen on whichever monitor the window is on.
 - **Keyboard:** with a Mac host, PC **Ctrl acts as ⌘ Command** (so Ctrl+C,
   Ctrl+V, Ctrl+Tab do what you expect), the **Windows key acts as Control**,
@@ -382,10 +385,14 @@ on a Windows edition without H.264) gets JPEG instead, and the host's log
 says so.
 
 On a Retina Mac the default, `--resolution auto`, follows the viewer window:
-while the window shows the Mac's screen bigger than its point size (say a
-1512×982-point MacBook screen in a 2560×1440 fullscreen window), the host
-sends every Retina pixel so text stays sharp; in a smaller window it sends
-the point size, a quarter of the data. The host's log says when it switches.
+as soon as the window shows the Mac's screen bigger than its point size (a
+1512×982-point MacBook screen in any window larger than that), the host sends
+every Retina pixel, so text stays sharp; in a window that size or smaller it
+sends the point size, a quarter of the data. The host's log says when it
+switches. The viewer opens its window large enough for every pixel when the
+monitor has room, so on a 1440p monitor a MacBook screen arrives sharp from
+the start. Before 0.5.0 the window opened at the point size and the host
+held back until it was 25% bigger, which is why text could look soft.
 
 For the lowest latency, use a cable on at least one side, or keep both on
 5 GHz Wi-Fi close to the router.
@@ -453,8 +460,14 @@ For the lowest latency, use a cable on at least one side, or keep both on
 
 - **Capture:** `xcap`'s video recorder, which uses ScreenCaptureKit on macOS
   and DXGI on Windows. On Retina displays the Mac scales frames down to point
-  size, a quarter of the data, unless the viewer reports a window big enough
-  to use every pixel; then the host restarts the capture at full resolution.
+  size, a quarter of the data, unless the viewer reports a window bigger than
+  that; then the host restarts the capture at full resolution. The host tells
+  the viewer each display's size in pixels, and the viewer opens its window
+  at that size, or as much of it as fits.
+- **Scaling:** the viewer fits the picture to its window with Lanczos when
+  shrinking it, which keeps small text sharpest, and Catmull-Rom when
+  enlarging it, which doesn't ring around letters. Several threads share the
+  work: on a desktop PC a Retina screen takes 4 to 8 ms.
 - **Diffing:** each frame is split into 64×64 tiles. Only tiles that changed
   are sent, with runs of neighbouring tiles merged into rectangles. Single-colour
   areas cost 3 bytes; the rest is LZ4-compressed RGB or JPEG. Encoding runs in
@@ -575,8 +588,11 @@ opening the viewer window. Otherwise the viewer plays the captured sound back
 into the speakers the host is recording, and it echoes louder and louder.
 
 To test video without moving anything, add `--test-pattern` to the host: it
-sends a Retina-sized page that scrolls down and up, then animates a box,
-every 8 seconds. Give the viewer `--snapshot shot.png --snapshot-updates 300`
+sends a page the size of a Retina MacBook screen that scrolls down and up,
+then animates a box, every 8 seconds. Like a Mac, it sends the point size
+until a viewer window is bigger than that; add `--resolution native` for
+every pixel from the start (a `--snapshot` has no window, so it gets the
+point size otherwise). Give the viewer `--snapshot shot.png --snapshot-updates 300`
 and it logs each update it receives, `video` or lossless rects.
 `cargo test --release -p deskbridge-video bench -- --ignored --nocapture`
 times encoding and decoding a scroll on Windows.
