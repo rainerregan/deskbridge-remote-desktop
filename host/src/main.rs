@@ -1,5 +1,6 @@
 //! DeskBridge host: run this on the machine you want to control (your Mac).
-//! It shares one display over TCP and replays the viewer's mouse and keyboard.
+//! It shares its displays over TCP, one viewer per display, and replays each
+//! viewer's mouse and keyboard.
 
 #[cfg(not(any(target_os = "macos", windows)))]
 compile_error!("the DeskBridge host supports macOS and Windows");
@@ -8,13 +9,15 @@ mod audio;
 mod encode;
 mod input;
 mod keymap;
+mod virtual_display;
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,14 +26,15 @@ use clap::Parser;
 use deskbridge_files::{Config, Direction, Event, Transfers, files_text, names_text, size_text};
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter, SessionKeys};
 use deskbridge_protocol::{
-    AudioChunk, ClipboardData, DEFAULT_PORT, FrameUpdate, HostHandshake, HostMsg, PEER_TIMEOUT, PROTOCOL_VERSION,
-    VideoFrame, ViewerHandshake, ViewerMsg, read_msg, write_msg,
+    AudioChunk, ClipboardData, DEFAULT_PORT, DISPLAY_WAIT, DisplayInfo, FrameUpdate, HostHandshake, HostMsg,
+    PEER_TIMEOUT, PROTOCOL_VERSION, VideoFrame, ViewerHandshake, ViewerMsg, read_msg, write_msg,
 };
 use xcap::{Frame, FrameBufferPool, FrameReceiver, Monitor, OutputSize, VideoRecorder, VideoRecorderOptions};
 
 use audio::AudioCapture;
 use encode::{Codec, Encoder, Update, VideoOptions};
 use input::{DisplayArea, Injector};
+use virtual_display::VirtualDisplay;
 
 /// Share this machine's screen with a DeskBridge viewer on your network.
 #[derive(Parser, Debug)]
@@ -44,9 +48,16 @@ struct Args {
     /// Password viewers must give. Without one, a random password is printed at startup.
     #[arg(long, env = "DESKBRIDGE_PASSWORD", hide_env_values = true)]
     password: Option<String>,
-    /// Which display to share (see --list-displays). Defaults to the main display.
+    /// Which display a viewer gets unless it asks for another (see
+    /// --list-displays). Defaults to the main display.
     #[arg(long)]
     display: Option<usize>,
+    /// Add a software display of this many pixels to the Mac while the host
+    /// runs, such as 2560x1440 to match a monitor on the PC. macOS treats it
+    /// as a second monitor; a viewer shows it with --display or
+    /// --all-displays. Repeat the option for more than one.
+    #[arg(long, value_name = "WIDTHxHEIGHT", value_parser = parse_size)]
+    virtual_display: Vec<(u32, u32)>,
     /// Print the available displays and exit.
     #[arg(long)]
     list_displays: bool,
@@ -145,21 +156,31 @@ fn main() -> Result<()> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Software displays stay until the host exits.
+    let mut software = Vec::new();
+    for (&(width, height), number) in args.virtual_display.iter().zip(1..) {
+        match VirtualDisplay::create(width, height, number) {
+            Ok(display) if display.monitor(Duration::from_secs(5)).is_some() => {
+                log::info!("added a {width}x{height} software display");
+                software.push(display);
+            }
+            Ok(_) => log::warn!("macOS made a {width}x{height} software display but does not list it; going on without it"),
+            Err(e) => log::warn!("no {width}x{height} software display: {e:#}"),
+        }
+    }
+
     let monitors = Monitor::all().context("cannot list displays")?;
+    let describe = |m: &Monitor| {
+        let added = software.iter().any(|display| m.id().ok() == Some(display.id()));
+        format!("{}{}", describe_monitor(m), if added { " (software)" } else { "" })
+    };
     if args.list_displays {
         for (i, m) in monitors.iter().enumerate() {
-            println!("{i}: {}", describe_monitor(m));
+            println!("{i}: {}", describe(m));
         }
         return Ok(());
     }
-    let index = match args.display {
-        Some(i) => i,
-        None => monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0),
-    };
-    let monitor = monitors
-        .get(index)
-        .with_context(|| format!("there is no display {index}; see --list-displays"))?
-        .clone();
+    let default = default_display(&args, &monitors)?;
 
     let password = args.password.clone().unwrap_or_else(random_password);
     let listener = TcpListener::bind((args.bind, args.port))
@@ -172,7 +193,11 @@ fn main() -> Result<()> {
 
     println!();
     println!("DeskBridge host is ready");
-    println!("  Display:  {index}: {}", describe_monitor(&monitor));
+    for (i, m) in monitors.iter().enumerate() {
+        let label = if i == 0 { "Displays:" } else { "" };
+        let shown = if i == default && monitors.len() > 1 { "  <- shown unless the viewer asks for another" } else { "" };
+        println!("  {label:<9} {i}: {}{shown}", describe(m));
+    }
     println!("  Address:  {lan_ip}:{}", args.port);
     if args.password.is_some() {
         println!("  Password: (as given)");
@@ -182,8 +207,13 @@ fn main() -> Result<()> {
     println!();
     println!("On your PC, run:");
     println!("  deskbridge-viewer {lan_ip} --password <password>");
+    if monitors.len() > 1 {
+        println!("  (add --all-displays for a window per display, or --display N for one of them)");
+    }
     println!();
 
+    let args = Arc::new(args);
+    let seats = Arc::new(Seats::default());
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
@@ -194,12 +224,164 @@ fn main() -> Result<()> {
         };
         let peer = stream.peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
         log::info!("connection from {peer}");
-        match run_session(stream, &args, &password, &monitor) {
-            Ok(()) => log::info!("{peer} disconnected"),
-            Err(e) => log::warn!("session with {peer} ended: {e:#}"),
+        // Viewers are greeted one at a time, which keeps password guessing
+        // slow. After that each display's viewer has its own thread.
+        let session = match greet(stream, &args, &password) {
+            Ok(session) => session,
+            Err(e) => {
+                log::warn!("turned {peer} away: {e:#}");
+                continue;
+            }
+        };
+        let (args, seats) = (args.clone(), seats.clone());
+        let serve = move || {
+            let display = session.display;
+            let Some(_seat) = seats.take(session.display_id, DISPLAY_WAIT) else {
+                log::info!("display {display} still has a viewer; turned {peer} away");
+                session.turn_away(format!("display {display} already has a viewer"), true);
+                return;
+            };
+            match run_session(session, &args) {
+                Ok(()) => log::info!("{peer} disconnected from display {display}"),
+                Err(e) => log::warn!("session with {peer} on display {display} ended: {e:#}"),
+            }
+        };
+        if let Err(e) = thread::Builder::new().name("session".into()).spawn(serve) {
+            log::warn!("cannot start a session: {e}");
         }
     }
     Ok(())
+}
+
+/// Parses a display size such as `2560x1440`.
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let (width, height) =
+        text.split_once(['x', 'X']).ok_or("give the size as WIDTHxHEIGHT in pixels, such as 2560x1440")?;
+    let pixels = |s: &str| s.trim().parse::<u32>().map_err(|_| format!("'{s}' is not a number of pixels"));
+    let (width, height) = (pixels(width)?, pixels(height)?);
+    if !(640..=7680).contains(&width) || !(480..=4320).contains(&height) {
+        return Err("a display can be from 640x480 to 7680x4320 pixels".into());
+    }
+    Ok((width, height))
+}
+
+/// The display a viewer gets when it doesn't ask for one.
+fn default_display(args: &Args, monitors: &[Monitor]) -> Result<usize> {
+    match args.display {
+        Some(index) if index < monitors.len() => Ok(index),
+        Some(index) => Err(no_such_display(index, monitors.len())),
+        None => Ok(monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0)),
+    }
+}
+
+fn no_such_display(index: usize, count: usize) -> anyhow::Error {
+    match count {
+        1 => anyhow::anyhow!("there is no display {index}: this host has one display, number 0"),
+        _ => anyhow::anyhow!("there is no display {index}: this host has displays 0 to {}", count.saturating_sub(1)),
+    }
+}
+
+/// The displays that have a viewer. Each takes one viewer at a time.
+#[derive(Default)]
+struct Seats {
+    taken: Mutex<HashSet<u32>>,
+    freed: Condvar,
+}
+
+/// One display's place for a viewer, given back when dropped.
+struct Seat<'a> {
+    seats: &'a Seats,
+    display_id: u32,
+}
+
+impl Seats {
+    /// Take the place at display `display_id`, waiting up to `patience` for
+    /// the viewer that has it to leave.
+    fn take(&self, display_id: u32, patience: Duration) -> Option<Seat<'_>> {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut taken, _) = self
+            .freed
+            .wait_timeout_while(taken, patience, |taken| taken.contains(&display_id))
+            .unwrap_or_else(PoisonError::into_inner);
+        // Not `then_some`: a seat made and dropped here would free the
+        // display under the viewer that has it.
+        taken.insert(display_id).then(|| Seat { seats: self, display_id })
+    }
+}
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.display_id);
+        self.seats.freed.notify_all();
+    }
+}
+
+/// A viewer that proved it knows the password and said what it wants.
+struct Session {
+    stream: TcpStream,
+    reader: SecureReader<BufReader<TcpStream>>,
+    writer: Writer,
+    /// The display to show, as --list-displays numbers it.
+    display: u32,
+    /// The system's own number for that display, which stays the same when
+    /// other displays come and go.
+    display_id: u32,
+    displays: Vec<DisplayInfo>,
+    /// Whether the viewer takes part in clipboard sharing and file transfer.
+    clipboard: bool,
+    files: bool,
+}
+
+impl Session {
+    /// Tell the viewer why it gets no session, and hang up.
+    fn turn_away(mut self, reason: String, try_again: bool) {
+        let _ = self.writer.send(&HostMsg::Refused { reason, try_again }).and_then(|()| self.writer.flush());
+    }
+}
+
+/// Authenticate a new connection and find the display it asks for.
+fn greet(stream: TcpStream, args: &Args, password: &str) -> Result<Session> {
+    stream.set_nodelay(true)?;
+    let keys = authenticate(&stream, password)?;
+    let (mut reader, writer) = keys.into_channel(
+        BufReader::new(stream.try_clone()?),
+        BufWriter::with_capacity(1 << 20, stream.try_clone()?),
+    );
+    let ViewerMsg::Start { display, clipboard, files } = reader.recv().context("the viewer did not say what to show")?
+    else {
+        bail!("the viewer did not start by saying what to show");
+    };
+    let chosen = Monitor::all().context("cannot list displays").and_then(|monitors| {
+        let index = match display {
+            Some(index) => index as usize,
+            None => default_display(args, &monitors)?,
+        };
+        let monitor = monitors.get(index).ok_or_else(|| no_such_display(index, monitors.len()))?;
+        let displays = monitors.iter().zip(0..).map(|(m, index)| display_info(m, index)).collect();
+        Ok((index as u32, monitor.id()?, displays))
+    });
+    let mut session =
+        Session { stream, reader, writer, display: 0, display_id: 0, displays: Vec::new(), clipboard, files };
+    match chosen {
+        Ok((display, display_id, displays)) => {
+            (session.display, session.display_id, session.displays) = (display, display_id, displays);
+            Ok(session)
+        }
+        Err(e) => {
+            session.turn_away(format!("{e:#}"), false);
+            Err(e)
+        }
+    }
+}
+
+fn display_info(m: &Monitor, index: u32) -> DisplayInfo {
+    DisplayInfo {
+        index,
+        name: m.friendly_name().or_else(|_| m.name()).unwrap_or_else(|_| "display".into()),
+        width: m.width().unwrap_or(0),
+        height: m.height().unwrap_or(0),
+        main: m.is_primary().unwrap_or(false),
+    }
 }
 
 /// State the capture loop and the input thread share.
@@ -220,15 +402,18 @@ impl Shared {
     }
 }
 
-fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let keys = authenticate(&stream, password)?;
-    let (reader, mut writer) = keys.into_channel(
-        BufReader::new(stream.try_clone()?),
-        BufWriter::with_capacity(1 << 20, stream.try_clone()?),
-    );
-    writer.send(&HostMsg::Welcome { host_name: host_name(), host_os: std::env::consts::OS.to_string() })?;
+fn run_session(session: Session, args: &Args) -> Result<()> {
+    let Session { stream, reader, mut writer, display, display_id, displays, clipboard, files } = session;
+    let monitor = Monitor::all()
+        .context("cannot list displays")?
+        .into_iter()
+        .find(|m| m.id().ok() == Some(display_id))
+        .with_context(|| format!("display {display} is gone"))?;
+    let monitor = &monitor;
+    let host_os = std::env::consts::OS.to_string();
+    writer.send(&HostMsg::Welcome { host_name: host_name(), host_os, display, displays })?;
     writer.flush()?;
+    log::info!("showing display {display}: {}", describe_monitor(monitor));
 
     let shared = Arc::new(Shared {
         acked: AtomicU64::new(0),
@@ -259,7 +444,7 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
 
     // Local clipboard changes travel to the capture loop, which owns the socket writer.
     let (clipboard_out_tx, clipboard_out) = mpsc::channel::<ClipboardData>();
-    let clipboard_in = if args.no_clipboard {
+    let clipboard_in = if args.no_clipboard || !clipboard {
         None
     } else {
         deskbridge_clipboard::start(move |data| {
@@ -278,7 +463,7 @@ fn run_session(stream: TcpStream, args: &Args, password: &str, monitor: &Monitor
         thread::Builder::new().name("extras-send".into()).spawn(move || send_extras(&extras_rx, &writer, &shared))?
     };
 
-    let transfers = file_transfers(args, &writer);
+    let transfers = file_transfers(args, &writer, files);
 
     let input_thread = {
         let shared = shared.clone();
@@ -303,8 +488,8 @@ const THIS_MACHINE: &str = if cfg!(target_os = "macos") { "the Mac" } else { "th
 
 /// Files dropped on the viewer arrive here; the viewer can ask for the
 /// files copied here.
-fn file_transfers(args: &Args, writer: &Arc<Mutex<Writer>>) -> Transfers {
-    let on = !args.no_files;
+fn file_transfers(args: &Args, writer: &Arc<Mutex<Writer>>, wanted: bool) -> Transfers {
+    let on = !args.no_files && wanted;
     let config = Config {
         save_to: on.then(|| args.save_to.clone().unwrap_or_else(deskbridge_files::downloads_folder)),
         accept_unrequested: true,
@@ -400,7 +585,7 @@ fn authenticate(stream: &TcpStream, password: &str) -> Result<SessionKeys> {
         Err(reason) => {
             let _ = write_msg(&mut w, &HostHandshake::Refused { reason: reason.clone() });
             let _ = w.flush();
-            // Slow down password guessing: connections are served one at a time.
+            // Slow down password guessing: viewers are greeted one at a time.
             thread::sleep(Duration::from_secs(2));
             bail!("refused viewer: {reason}");
         }
@@ -472,6 +657,8 @@ fn input_loop(
                 }
                 shared.video.store(h264, Ordering::Release);
             }
+            // Only a session's first message, which greet() has taken.
+            Ok(ViewerMsg::Start { .. }) => {}
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 log::warn!(
                     "the viewer went silent for {} s (its PC may have gone to sleep or lost its network)",
@@ -845,5 +1032,37 @@ mod tests {
         assert_eq!(wanted_size(OutputSize::Logical, (1780, 1160), points), OutputSize::Logical);
         assert_eq!(wanted_size(OutputSize::Native, (1780, 1160), points), OutputSize::Native);
         assert_eq!(wanted_size(OutputSize::Native, (0, 0), (0, 0)), OutputSize::Native);
+    }
+
+    #[test]
+    fn each_display_takes_one_viewer_and_the_next_waits_its_turn() {
+        let seats = Arc::new(Seats::default());
+        let first = seats.take(7, Duration::ZERO).expect("a free display is taken at once");
+        assert!(seats.take(8, Duration::ZERO).is_some(), "another display is free");
+        assert!(seats.take(7, Duration::from_millis(20)).is_none(), "a taken display stays taken");
+
+        // A viewer that waits gets the display as soon as the first leaves.
+        let waiting = {
+            let seats = seats.clone();
+            thread::spawn(move || seats.take(7, Duration::from_secs(10)).is_some())
+        };
+        thread::sleep(Duration::from_millis(50));
+        let asked = Instant::now();
+        drop(first);
+        assert!(waiting.join().unwrap());
+        assert!(asked.elapsed() < Duration::from_secs(5), "it did not wait out its patience");
+        // The waiting viewer's seat was given back when its thread ended.
+        assert!(seats.take(7, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn display_sizes_are_read_from_the_command_line() {
+        assert_eq!(parse_size("2560x1440"), Ok((2560, 1440)));
+        assert_eq!(parse_size("1920X1080"), Ok((1920, 1080)));
+        assert!(parse_size("2560").is_err());
+        assert!(parse_size("widexhigh").is_err());
+        assert!(parse_size("100x100").is_err(), "too small to be a display");
+        assert!(no_such_display(3, 2).to_string().contains("displays 0 to 1"));
+        assert!(no_such_display(1, 1).to_string().contains("one display"));
     }
 }

@@ -66,6 +66,9 @@ pub struct Stats {
 
 pub struct Options {
     pub host_name: String,
+    /// Which of the host's displays this window shows, for the title: empty
+    /// when the host has only one.
+    pub display: String,
     pub view_only: bool,
     pub swap_ctrl_cmd: bool,
     /// Send Windows-key shortcuts to the host while the window is in front.
@@ -398,7 +401,9 @@ impl App {
         } else {
             self.files.status.current()
         };
-        let parts = [status.as_deref(), Some(&self.options.host_name), Some(&self.stats_text), Some("DeskBridge")];
+        let options = &self.options;
+        let parts =
+            [status.as_deref(), Some(&options.host_name), Some(&options.display), Some(&self.stats_text), Some("DeskBridge")];
         let title: Vec<&str> = parts.into_iter().flatten().filter(|part| !part.is_empty()).collect();
         window.set_title(&title.join(" - "));
     }

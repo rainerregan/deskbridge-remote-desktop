@@ -208,6 +208,11 @@ impl<R: Read> SecureReader<R> {
     pub fn last_len(&self) -> usize {
         4 + self.buf.len()
     }
+
+    /// What the messages are read from: to set a socket's timeout, say.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
 }
 
 #[cfg(test)]

@@ -23,8 +23,8 @@ use clap::Parser;
 use deskbridge_files::{Config, Direction, Event, Transfers, names_text, size_text};
 use deskbridge_protocol::secure::{KeyExchange, Role, SecureReader, SecureWriter};
 use deskbridge_protocol::{
-    ClipboardData, DEFAULT_PORT, HostHandshake, HostMsg, PEER_TIMEOUT, PING_INTERVAL, PROTOCOL_VERSION,
-    ViewerHandshake, ViewerMsg, read_msg, write_msg,
+    ClipboardData, DEFAULT_PORT, DISPLAY_WAIT, DisplayInfo, HostHandshake, HostMsg, PEER_TIMEOUT, PING_INTERVAL,
+    PROTOCOL_VERSION, ViewerHandshake, ViewerMsg, read_msg, write_msg,
 };
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
@@ -85,15 +85,51 @@ struct Args {
     /// With --snapshot: how many updates to receive before saving.
     #[arg(long, default_value_t = 1, requires = "snapshot")]
     snapshot_updates: u32,
+    /// Which of the host's displays to show, as `deskbridge-host
+    /// --list-displays` numbers them. Without it the host chooses: its main
+    /// display, unless it was started with --display.
+    #[arg(long, value_name = "N")]
+    display: Option<u32>,
+    /// Open a window for each of the host's displays, to put side by side.
+    /// This window keeps the sound, the clipboard and file transfer. With
+    /// --snapshot, saves one picture per display.
+    #[arg(long, conflicts_with_all = ["display", "send", "fetch"])]
+    all_displays: bool,
 }
 
 struct Welcome {
     host_name: String,
     host_os: String,
+    /// The display this connection shows, and all the host has.
+    display: u32,
+    displays: Vec<DisplayInfo>,
+}
+
+impl Welcome {
+    /// "display 1", for window titles; empty when the host has only one.
+    fn display_label(&self) -> String {
+        if self.displays.len() > 1 { format!("display {}", self.display) } else { String::new() }
+    }
+}
+
+/// What a connection asks of the host: see [`ViewerMsg::Start`].
+#[derive(Clone, Copy)]
+struct Ask {
+    display: Option<u32>,
+    clipboard: bool,
+    files: bool,
 }
 
 /// The two encrypted halves of the connection.
 type Reader = SecureReader<BufReader<TcpStream>>;
+
+/// How long `reader` waits for the host's next message before it gives up;
+/// `None` is for ever. This goes to the reader's own copy of the socket:
+/// on Windows each copy keeps the timeout it was made with, so one set on
+/// another copy would never reach it.
+fn set_patience(reader: &Reader, patience: Option<Duration>) -> std::io::Result<()> {
+    reader.get_ref().get_ref().set_read_timeout(patience)
+}
 type Writer = SecureWriter<BufWriter<TcpStream>>;
 
 /// One encrypted connection to the host.
@@ -113,31 +149,115 @@ fn main() -> Result<()> {
         Some(p) => p.clone(),
         None => prompt_password()?,
     };
-    let conn = connect(addr, &password)?;
-    log::info!("connected to {} ({}); the connection is encrypted", conn.welcome.host_name, conn.welcome.host_os);
+    let transferring = args.fetch || !args.send.is_empty();
+    let ask = Ask {
+        display: args.display,
+        clipboard: !args.no_clipboard && args.snapshot.is_none() && !transferring,
+        files: !args.no_files && args.snapshot.is_none(),
+    };
+    let conn = connect(addr, &password, ask)?;
+    let welcome = &conn.welcome;
+    log::info!("connected to {} ({}); the connection is encrypted", welcome.host_name, welcome.host_os);
+    if welcome.displays.len() > 1 {
+        let list: Vec<String> =
+            welcome.displays.iter().map(|d| format!("{}: {} {}x{}", d.index, d.name, d.width, d.height)).collect();
+        log::info!("showing display {} of {} ({})", welcome.display, welcome.displays.len(), list.join("; "));
+    }
+    // The other displays each get a viewer of their own.
+    let companions: Vec<_> = if args.all_displays {
+        let others = welcome.displays.iter().filter(|d| d.index != welcome.display);
+        others.filter_map(|d| start_companion(&args, &password, d.index)).collect()
+    } else {
+        Vec::new()
+    };
 
     if let Some(path) = &args.snapshot {
-        snapshot(conn, path, &args)
-    } else if args.fetch || !args.send.is_empty() {
+        let saved = snapshot(conn, path, &args);
+        // Their pictures are part of this command's result.
+        for mut companion in companions {
+            let _ = companion.wait();
+        }
+        saved
+    } else if transferring {
         transfer_once(conn, &args)
     } else {
-        run_window(conn, addr, password, &args)
+        run_window(conn, addr, password, ask, &args)
     }
 }
 
-fn connect(addr: SocketAddr, password: &str) -> Result<Connection> {
+/// Start another viewer for the host's display `index`, in a window (or a
+/// snapshot) of its own. The sound, the clipboard and file transfer stay
+/// with this one, so nothing arrives twice.
+fn start_companion(args: &Args, password: &str, index: u32) -> Option<std::process::Child> {
+    let started = std::env::current_exe().and_then(|program| {
+        std::process::Command::new(program)
+            .args(companion_args(args, index))
+            // Not on the command line, where other programs could read it.
+            .env("DESKBRIDGE_PASSWORD", password)
+            .spawn()
+    });
+    match started {
+        Ok(child) => {
+            log::info!("opened another viewer for display {index}");
+            Some(child)
+        }
+        Err(e) => {
+            log::warn!("cannot open a viewer for display {index}: {e}");
+            None
+        }
+    }
+}
+
+/// The command line of the viewer that shows display `index` alongside this one.
+fn companion_args(args: &Args, index: u32) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = vec![args.host.clone().into(), "--display".into(), index.to_string().into()];
+    out.extend(["--no-audio", "--no-clipboard", "--no-files"].map(Into::into));
+    let passed_on = [
+        (args.view_only, "--view-only"),
+        (args.no_swap_ctrl_cmd, "--no-swap-ctrl-cmd"),
+        (args.local_win_key, "--local-win-key"),
+    ];
+    out.extend(passed_on.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.into()));
+    if let Some(path) = &args.snapshot {
+        // shot.png becomes shot-display1.png
+        let mut name = path.file_stem().unwrap_or_default().to_os_string();
+        name.push(format!("-display{index}"));
+        let mut path = path.with_file_name(name);
+        path.set_extension("png");
+        out.extend(["--snapshot".into(), path.into(), "--snapshot-updates".into(), args.snapshot_updates.to_string().into()]);
+    }
+    out
+}
+
+fn connect(addr: SocketAddr, password: &str, ask: Ask) -> Result<Connection> {
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .with_context(|| format!("cannot reach the host at {addr}; is deskbridge-host running there?"))?;
     stream.set_nodelay(true)?;
-    let (welcome, reader, writer) = handshake(&stream, password)?;
+    let (welcome, reader, writer) = handshake(&stream, password, ask)?;
     Ok(Connection { stream, reader, writer, welcome })
 }
 
-/// Whether connecting again could help: the network failed, rather than the
-/// host turning the viewer away (wrong password, another version).
+/// Whether connecting again could help: the network failed or the display
+/// is taken for now, rather than the host turning the viewer away for good
+/// (wrong password, another version, no such display).
 fn worth_retrying(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != ErrorKind::InvalidData))
+    error.chain().any(|cause| {
+        cause.is::<TakenForNow>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != ErrorKind::InvalidData)
+    })
 }
+
+/// The host's reason for turning the viewer away when trying again can help.
+#[derive(Debug)]
+struct TakenForNow(String);
+
+impl std::fmt::Display for TakenForNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the host cannot show that yet: {}", self.0)
+    }
+}
+
+impl std::error::Error for TakenForNow {}
 
 /// Why a connection ended, for the log and the title.
 fn describe_loss(error: &std::io::Error) -> String {
@@ -166,7 +286,7 @@ fn file_transfers(args: &Args, tx: Sender<ViewerMsg>, events: impl Fn(Event) + S
 /// Headless mode: send files to the host, or fetch the files copied there, then exit.
 fn transfer_once(conn: Connection, args: &Args) -> Result<()> {
     let Connection { stream, reader, writer, welcome } = conn;
-    stream.set_read_timeout(Some(PEER_TIMEOUT))?;
+    set_patience(&reader, Some(PEER_TIMEOUT))?;
     let (tx, rx) = mpsc::channel();
     {
         let stream = stream.try_clone()?;
@@ -256,7 +376,7 @@ fn prompt_password() -> Result<String> {
 
 /// Prove to each other that both sides know the password (without sending
 /// it), agree on session keys, and switch to the encrypted channel.
-fn handshake(stream: &TcpStream, password: &str) -> Result<(Welcome, Reader, Writer)> {
+fn handshake(stream: &TcpStream, password: &str, ask: Ask) -> Result<(Welcome, Reader, Writer)> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = Vec::new();
     let greeting = read_msg(&mut &*stream, &mut buf).map_err(|e| {
@@ -288,15 +408,23 @@ fn handshake(stream: &TcpStream, password: &str) -> Result<(Welcome, Reader, Wri
         HostHandshake::Challenge { .. } => bail!("unexpected reply from the host"),
     }
 
-    let (mut reader, writer) = keys.into_channel(
+    let (mut reader, mut writer) = keys.into_channel(
         BufReader::with_capacity(1 << 20, stream.try_clone()?),
         BufWriter::new(stream.try_clone()?),
     );
-    let HostMsg::Welcome { host_name, host_os } = reader.recv()? else {
-        bail!("unexpected first message from the host");
+    let Ask { display, clipboard, files } = ask;
+    writer.send(&ViewerMsg::Start { display, clipboard, files })?;
+    writer.flush()?;
+    // A display that has a viewer already keeps the next one waiting a while.
+    set_patience(&reader, Some(DISPLAY_WAIT + Duration::from_secs(5)))?;
+    let welcome = match reader.recv().context("the host did not start the session")? {
+        HostMsg::Welcome { host_name, host_os, display, displays } => Welcome { host_name, host_os, display, displays },
+        HostMsg::Refused { reason, try_again: true } => return Err(TakenForNow(reason).into()),
+        HostMsg::Refused { reason, try_again: false } => bail!("the host refused the connection: {reason}"),
+        _ => bail!("unexpected first message from the host"),
     };
-    stream.set_read_timeout(None)?;
-    Ok((Welcome { host_name, host_os }, reader, writer))
+    set_patience(&reader, None)?;
+    Ok((welcome, reader, writer))
 }
 
 /// Sound received in `--snapshot` mode, which doesn't play it.
@@ -380,7 +508,7 @@ fn snapshot(conn: Connection, path: &Path, args: &Args) -> Result<()> {
         // Ends on the deadline, or on the first read timeout (the stream
         // is abandoned afterwards, so a half-read message doesn't matter).
         let until = Instant::now() + Duration::from_secs(1);
-        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        set_patience(&reader, Some(Duration::from_millis(250)))?;
         while Instant::now() < until {
             match reader.recv() {
                 Ok(HostMsg::Audio(chunk)) => sound.add(&chunk),
@@ -403,7 +531,7 @@ fn snapshot(conn: Connection, path: &Path, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_window(first: Connection, addr: SocketAddr, password: String, args: &Args) -> Result<()> {
+fn run_window(first: Connection, addr: SocketAddr, password: String, ask: Ask, args: &Args) -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     // No raw input: the window's own key and mouse events are all it needs,
     // and with raw input on, Windows didn't call the keyboard hook
@@ -445,6 +573,7 @@ fn run_window(first: Connection, addr: SocketAddr, password: String, args: &Args
 
     let options = Options {
         host_name: first.welcome.host_name.clone(),
+        display: first.welcome.display_label(),
         view_only: args.view_only,
         swap_ctrl_cmd: first.welcome.host_os == "macos" && !args.no_swap_ctrl_cmd,
         grab_win_key: !args.local_win_key,
@@ -453,6 +582,7 @@ fn run_window(first: Connection, addr: SocketAddr, password: String, args: &Args
     let link = Link {
         addr,
         password,
+        ask,
         screen: screen.clone(),
         stats: stats.clone(),
         tx: tx.clone(),
@@ -487,6 +617,7 @@ struct Outlets {
 struct Link {
     addr: SocketAddr,
     password: String,
+    ask: Ask,
     screen: Arc<Mutex<Screen>>,
     stats: Arc<Stats>,
     /// For acks and full-frame requests.
@@ -551,8 +682,7 @@ impl Link {
         if let Some(data) = clipboard {
             hello.push(ViewerMsg::Clipboard(data));
         }
-        let started = stream
-            .set_read_timeout(Some(PEER_TIMEOUT))
+        let started = set_patience(&reader, Some(PEER_TIMEOUT))
             .and_then(|()| hello.iter().try_for_each(|msg| writer.send(msg)))
             .and_then(|()| writer.flush())
             .and_then(|()| stream.try_clone());
@@ -613,7 +743,8 @@ impl Link {
                     self.stats.rtt_us.store(rtt.max(1), Ordering::Relaxed);
                     continue;
                 }
-                Ok(HostMsg::Welcome { .. }) => continue,
+                // Both belong to the start of a session, which is over.
+                Ok(HostMsg::Welcome { .. } | HostMsg::Refused { .. }) => continue,
                 Err(e) => return describe_loss(&e),
             };
             self.stats.updates.fetch_add(1, Ordering::Relaxed);
@@ -647,7 +778,7 @@ impl Link {
                     Err(RecvTimeoutError::Disconnected) => return None,
                 }
             }
-            match connect(self.addr, &self.password) {
+            match connect(self.addr, &self.password, self.ask) {
                 Ok(conn) => return Some(conn),
                 Err(e) if worth_retrying(&e) => {
                     log::info!("reconnect attempt {attempt}: {e:#}");
@@ -693,5 +824,61 @@ fn send_loop(mut writer: Writer, rx: &Receiver<ViewerMsg>, epoch: Instant, stop:
         if sent.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &[&str]) -> Args {
+        Args::try_parse_from(["deskbridge-viewer"].iter().chain(line)).unwrap()
+    }
+
+    fn companion(line: &[&str], index: u32) -> Vec<String> {
+        companion_args(&args(line), index).iter().map(|arg| arg.to_string_lossy().replace('\\', "/")).collect()
+    }
+
+    #[test]
+    fn the_other_displays_get_viewers_without_sound_clipboard_or_the_password() {
+        let line = companion(&["mac.local:6000", "--password", "secret", "--all-displays", "--view-only"], 1);
+        assert_eq!(
+            line,
+            ["mac.local:6000", "--display", "1", "--no-audio", "--no-clipboard", "--no-files", "--view-only"]
+        );
+        // What the companion is started with must itself be a valid command line.
+        let parsed = args(&line.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((parsed.display, parsed.all_displays, parsed.no_audio), (Some(1), false, true));
+    }
+
+    #[test]
+    fn a_snapshot_of_all_displays_saves_one_picture_each() {
+        let line = companion(&["mac", "--all-displays", "--snapshot", "shots/desk.png", "--snapshot-updates", "5"], 2);
+        assert_eq!(line[6..], ["--snapshot", "shots/desk-display2.png", "--snapshot-updates", "5"]);
+    }
+
+    #[test]
+    fn all_displays_cannot_be_combined_with_one_display() {
+        assert!(Args::try_parse_from(["deskbridge-viewer", "mac", "--all-displays", "--display", "1"]).is_err());
+    }
+
+    #[test]
+    fn a_taken_display_is_worth_another_try_and_a_missing_one_is_not() {
+        let taken = anyhow::Error::from(TakenForNow("display 1 already has a viewer".into()));
+        assert!(worth_retrying(&taken));
+        assert!(format!("{taken:#}").contains("display 1 already has a viewer"));
+        assert!(!worth_retrying(&anyhow!("the host refused the connection: there is no display 4")));
+        let dropped = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionReset)).context("lost");
+        assert!(worth_retrying(&dropped));
+    }
+
+    #[test]
+    fn the_title_names_the_display_only_when_there_are_several() {
+        let display = |index| DisplayInfo { index, name: "Display".into(), width: 1920, height: 1080, main: index == 0 };
+        let mut welcome = Welcome { host_name: "mac".into(), host_os: "macos".into(), display: 0, displays: vec![display(0)] };
+        assert_eq!(welcome.display_label(), "");
+        welcome.displays.push(display(1));
+        welcome.display = 1;
+        assert_eq!(welcome.display_label(), "display 1");
     }
 }

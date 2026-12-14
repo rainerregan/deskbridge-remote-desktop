@@ -11,9 +11,12 @@
 //!    derived the same key (so it knows the password).
 //! 3. Host checks the proof and sends [`HostHandshake::Accepted`] with its own
 //!    proof, or [`HostHandshake::Refused`] and closes.
-//! 4. Encrypted from here on. Host sends [`HostMsg::Welcome`], then streams
-//!    [`HostMsg::Frame`]; the viewer acks each one with [`ViewerMsg::Ack`] and
-//!    sends [`ViewerMsg::Input`] as the user interacts.
+//! 4. Encrypted from here on. The viewer sends [`ViewerMsg::Start`], naming
+//!    the display it wants. The host answers [`HostMsg::Welcome`], or
+//!    [`HostMsg::Refused`] and closes. It then streams [`HostMsg::Frame`];
+//!    the viewer acks each one with [`ViewerMsg::Ack`] and sends
+//!    [`ViewerMsg::Input`] as the user interacts. A host serves one viewer
+//!    per display at a time; another viewer for the same display waits.
 //! 5. Either side sends `Clipboard` whenever its clipboard changes.
 //! 6. After [`ViewerMsg::SetAudio`] the host streams [`HostMsg::Audio`].
 //! 7. Files travel either way as [`FileMsg`]s, always started by the viewer.
@@ -35,7 +38,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod hid;
 pub mod secure;
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const DEFAULT_PORT: u16 = 5960;
 
 /// How often the viewer pings the host.
@@ -45,6 +48,12 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// machine that sleeps or leaves the network goes unnoticed until TCP
 /// gives up, which takes far longer.
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a host keeps a viewer waiting for a display that has a viewer
+/// already, before it turns the newcomer away. A little longer than
+/// [`PEER_TIMEOUT`], so a viewer that lost its connection and comes back
+/// gets its display again once the host has given the old connection up.
+pub const DISPLAY_WAIT: Duration = Duration::from_secs(PEER_TIMEOUT.as_secs() + 2);
 
 /// Side length of the square tiles the host diffs the screen in.
 pub const TILE_SIZE: u32 = 64;
@@ -76,7 +85,9 @@ pub enum ViewerHandshake {
 /// Encrypted messages from the host.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum HostMsg {
-    Welcome { host_name: String, host_os: String },
+    /// The answer to [`ViewerMsg::Start`]: `display` is the one this
+    /// session shows, `displays` everything the host could show.
+    Welcome { host_name: String, host_os: String, display: u32, displays: Vec<DisplayInfo> },
     Frame(FrameUpdate),
     /// The host's clipboard changed.
     Clipboard(ClipboardData),
@@ -86,6 +97,23 @@ pub enum HostMsg {
     /// The answer to [`ViewerMsg::Ping`], echoing its `sent_us`.
     Pong { sent_us: u64 },
     Video(VideoFrame),
+    /// Instead of [`HostMsg::Welcome`]: the host will not serve this
+    /// session. `try_again` tells a display that has a viewer already,
+    /// which can change, from a request that can never work, such as a
+    /// display the host does not have.
+    Refused { reason: String, try_again: bool },
+}
+
+/// One of the host's displays, as `deskbridge-host --list-displays` numbers them.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub index: u32,
+    pub name: String,
+    /// The size in points (pixels on anything but a Retina display).
+    pub width: u32,
+    pub height: u32,
+    /// The host's main display.
+    pub main: bool,
 }
 
 /// Encrypted messages from the viewer.
@@ -109,6 +137,12 @@ pub enum ViewerMsg {
     /// Whether the viewer can decode [`HostMsg::Video`]. Without this the
     /// host sends only [`HostMsg::Frame`].
     VideoSupport { h264: bool },
+    /// The first message of every session. `display` picks one of the
+    /// host's displays by index; `None` leaves the choice to the host.
+    /// `clipboard` and `files` say whether this viewer takes part in
+    /// clipboard sharing and file transfer: a second window onto the same
+    /// host leaves them to the first.
+    Start { display: Option<u32>, clipboard: bool, files: bool },
 }
 
 /// File transfer, in either direction. The viewer starts every transfer:
@@ -389,6 +423,21 @@ mod tests {
         assert_eq!((v.seq, v.width, v.h264.len(), v.regions[0]), (9, 3024, 5, region));
         let ViewerMsg::VideoSupport { h264 } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
         assert!(h264);
+
+        wire.clear();
+        let second = DisplayInfo { index: 1, name: "DeskBridge".into(), width: 2560, height: 1440, main: false };
+        write_msg(&mut wire, &ViewerMsg::Start { display: Some(1), clipboard: false, files: true }).unwrap();
+        let welcome =
+            HostMsg::Welcome { host_name: "mac".into(), host_os: "macos".into(), display: 1, displays: vec![second.clone()] };
+        write_msg(&mut wire, &welcome).unwrap();
+        write_msg(&mut wire, &HostMsg::Refused { reason: "there is no display 4".into(), try_again: false }).unwrap();
+        let mut r = wire.as_slice();
+        let ViewerMsg::Start { display, clipboard, files } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((display, clipboard, files), (Some(1), false, true));
+        let HostMsg::Welcome { display, displays, .. } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((display, displays), (1, vec![second]));
+        let HostMsg::Refused { reason, try_again } = read_msg(&mut r, &mut buf).unwrap() else { panic!() };
+        assert_eq!((reason.as_str(), try_again), ("there is no display 4", false));
     }
 
     #[test]

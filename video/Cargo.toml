@@ -1,6 +1,6 @@
 [package]
 name = "deskbridge-video"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "H.264 video for DeskBridge: hardware encoding on the host, decoding on the viewer"
 

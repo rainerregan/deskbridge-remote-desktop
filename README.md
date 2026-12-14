@@ -9,7 +9,7 @@ move in either direction. It's written in Rust and has two programs:
 
 | Program | Runs on | What it does |
 |---|---|---|
-| `deskbridge-host` | the **Mac** (also works on Windows) | Captures one display, sends the parts that changed, replays your mouse and keyboard |
+| `deskbridge-host` | the **Mac** (also works on Windows) | Captures its displays (one viewer each), sends the parts that changed, replays your mouse and keyboard |
 | `deskbridge-viewer` | the **PC** (also builds on macOS/Linux) | Shows the host screen in a window and sends your mouse and keyboard |
 
 ```
@@ -136,6 +136,57 @@ once and you can leave out `--password`.
   says `Reconnecting…`. It tries again every 2 seconds and carries on by
   itself once the Mac answers. Close the window to give up.
 
+### A second monitor
+
+The viewer can show each of the Mac's displays in a window of its own, so
+two monitors on the PC work like two monitors on the Mac.
+
+If the Mac has only its own screen, the host can add a display in software.
+Give it the size of the PC monitor it will be shown on, so it appears pixel
+for pixel:
+
+```bash
+./deskbridge-host --virtual-display 2560x1440
+```
+
+macOS now has a second monitor of that size for as long as the host runs.
+The host lists it with the others when it starts:
+
+```
+  Displays: 0: Built-in Retina Display, 1512x982 at scale 2 (main)  <- shown unless the viewer asks for another
+            1: DeskBridge 1, 2560x1440 at scale 1 (software)
+```
+
+On the PC, one command opens a window for every display:
+
+```powershell
+.\deskbridge-viewer.exe 192.168.1.23 --all-displays
+```
+
+- Put each window on a monitor and press **Ctrl+Alt+Enter** in it for
+  fullscreen. The title says which display a window shows.
+- Move the pointer into a window to use that display. Click in it before
+  typing, so Windows sends the keyboard to that window.
+- **Arrange the displays on the Mac to match your desk:** System Settings →
+  Displays → Arrange, then drag the new display to the side its PC monitor
+  is on. macOS remembers this for next time.
+- To move a Mac window to the other display, hover over its green button
+  and choose **Move to …** (or use the Window menu). A drag can't cross from
+  one viewer window into the other.
+- Sound, the clipboard and file transfer go through the first window. The
+  others only show their display and send your mouse and keyboard.
+- Each window is a viewer of its own: closing one leaves the others open,
+  and each reconnects by itself.
+- `--display 1` shows just that display. Without either option the viewer
+  gets the Mac's main display, or the one the host was started with
+  `--display` for.
+- A real second monitor attached to the Mac works the same way, without
+  `--virtual-display`. Repeat `--virtual-display` for more than one.
+
+The software display uses a part of macOS that Apple doesn't document
+(`CGVirtualDisplay`, there since macOS 10.14). If a version of macOS doesn't
+have it, the host says so and carries on with the displays it has.
+
 ### Clipboard
 
 While a viewer is connected, anything you copy on either machine can be
@@ -195,7 +246,7 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 - `--save-to FOLDER` on either side changes where arriving files go.
   `--no-files` on either side turns file transfer off.
 - Without a window (from a script, say), the viewer can do one transfer and
-  exit. The host serves one viewer at a time, so close the window first:
+  exit. Each display has one viewer at a time, so close its window first:
 
   ```powershell
   .\deskbridge-viewer.exe 192.168.1.23 --send report.pdf Photos
@@ -214,7 +265,8 @@ Everything the Mac plays comes out of the PC's speakers or headphones.
 | Less CPU and bandwidth, motion a bit less smooth | `--fps 30` (default 60) |
 | Always send every Retina pixel, whatever the window size | `--resolution native` |
 | Always send the point size (a quarter of the pixels), e.g. on slow Wi-Fi | `--resolution points` |
-| Share an external monitor attached to the Mac | `--list-displays`, then `--display 1` |
+| Show another display than the main one by default | `--list-displays`, then `--display 1` (a viewer can still ask for any with its own `--display`) |
+| Use a second PC monitor as a second Mac monitor | `--virtual-display 2560x1440`, and `--all-displays` on the viewer (see [A second monitor](#a-second-monitor)) |
 | Scrolling too fast or slow | `--scroll-speed 2` (default 3 on Mac) |
 | No clipboard sharing | `--no-clipboard` on either side |
 | No sound | `--no-audio` on either side |
@@ -276,9 +328,12 @@ For the lowest latency, use a cable on at least one side, or keep both on
   then shows `Reconnecting…` until you open the lid. Leave the lid open
   (you can turn the brightness all the way down), and keep the Mac on power:
   on battery macOS may still sleep it.
-- One viewer at a time; a second one waits until the first disconnects. A
-  viewer that vanishes without saying goodbye (its PC slept or lost the
-  network) is dropped after 10 seconds.
+- One viewer per display at a time. A second viewer for the same display
+  waits up to 12 seconds for the first to leave; after that it is told the
+  display is taken. A viewer that vanishes without saying goodbye (its PC
+  slept or lost the network) is dropped after 10 seconds.
+- A drag can't cross from one display's window into another's, and a
+  software display is always one pixel per point (not Retina).
 - Sound goes one way, Mac to PC: the PC's microphone isn't sent.
 - You can't drag files out of the window onto the PC. Copy them in Finder
   and press Ctrl+Alt+D instead.
@@ -307,6 +362,14 @@ For the lowest latency, use a cable on at least one side, or keep both on
   fails, the host carries on with JPEG.
 - **Flow control:** the viewer acks each update and the host stays at most two
   captures ahead. On a slow link you get fewer but fresh frames, not lag.
+- **Displays:** a viewer's first encrypted message names the display it
+  wants, and the host's answer lists all of them. Passwords are still checked
+  one connection at a time, which keeps guessing slow; after that each
+  display's session runs in a thread of its own, with its own capture,
+  encoder and pointer mapping. `--all-displays` starts one more viewer
+  process per display and hands it the password through its environment, not
+  its command line. A software display is a `CGVirtualDisplay` with a single
+  mode of the size you gave, kept alive by the host process.
 - **Input:** the viewer sends physical keys as USB HID codes (layout
   independent) and the pointer as a fraction of the screen. The host maps
   them to macOS key codes and posts them with `enigo` (CGEvent), including
@@ -374,7 +437,9 @@ cargo run --release -p deskbridge-viewer -- 127.0.0.1 --password test --snapshot
 
 `--snapshot` saves the host screen to a PNG without opening a window, then
 reports the sound that arrived, e.g. `Sound: 1.53 s received at 48000 Hz,
-peak level 25%`. It doesn't play it.
+peak level 25%`. It doesn't play it. On a PC with two monitors, add
+`--all-displays` and it saves one picture per display (`shot.png` and
+`shot-display1.png`), each from its own connection to the one host.
 
 When both programs run on one PC, start one of them with `--no-audio` before
 opening the viewer window. Otherwise the viewer plays the captured sound back
@@ -402,8 +467,8 @@ badge at the top shows the latest result. `cargo test -p deskbridge-viewer
 Push a tag that starts with `v`:
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 GitHub Actions then builds both programs on a Mac (one file for Apple
@@ -426,7 +491,11 @@ zips as a release. The steps are in `.github/workflows/release.yml`.
 | The host logs `no video` or `video stopped` | The Mac's video encoder refused to start or failed. The host carries on with JPEG; the message says why |
 | `no files are copied on the Mac` after Ctrl+Alt+D | Select the files in Finder and press Ctrl+C in the viewer (⌘C) first. Copied text doesn't count |
 | `Sending stopped: … Operation not permitted` (or receiving) | macOS blocked Terminal from that folder. Allow it under System Settings → Privacy & Security → Files and Folders, or start the host with `--save-to` another folder |
-| `host speaks protocol 7, viewer speaks 6` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
+| `display 1 already has a viewer` | Each display shows in one viewer at a time. Close the other window for that display, or pick another with `--display`. A window that was reconnecting keeps trying by itself |
+| `there is no display 2` | The numbers are the ones `deskbridge-host --list-displays` prints, starting at 0. A software display only exists while the host that added it is running |
+| The host logs `no 2560x1440 software display: …` | macOS refused to add the display; the message says why. The host carries on with the Mac's real displays. Sizes from 640x480 to 7680x4320 are accepted |
+| The pointer moves the wrong way between the two windows | The Mac thinks the displays sit the other way round. Fix it under System Settings → Displays → Arrange |
+| `host speaks protocol 8, viewer speaks 7` (or the other way round) | Use the same version on both sides: download both zips from the same release, or rebuild both from the same version of this folder |
 | `Reconnecting to … (no answer for 10 s)` | The Mac stopped answering: usually it went to sleep (lid closed, or on battery) or its Wi-Fi dropped. Open the lid, plug it in, and the viewer carries on by itself. The host's log says `the viewer went silent` if it was the PC's side instead |
 | Win+←/→ moves Windows windows instead of switching Mac desktops | Click inside the viewer window first so it's in front, and check you didn't start it with `--local-win-key`. The viewer's terminal should say `while this window is in front, the Windows key and its shortcuts go to the host` when it starts |
 | Win+←/→ does nothing at all | Look at the viewer's terminal. If it says `Win+ArrowRight went to the host as Control+ArrowRight`, the keys reached the Mac: check that you have more than one desktop (Mission Control, + at the top) and that the shortcuts are on under System Settings → Keyboard → Keyboard Shortcuts → Mission Control. If it says nothing, the PC kept the keys |
