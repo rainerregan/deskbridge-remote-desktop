@@ -16,6 +16,7 @@ use xcap::Monitor;
 /// be captured like any other. It disappears when this is dropped.
 pub struct VirtualDisplay {
     id: u32,
+    size: (u32, u32),
     #[cfg(target_os = "macos")]
     _display: mac::Display,
 }
@@ -27,7 +28,7 @@ impl VirtualDisplay {
         #[cfg(target_os = "macos")]
         {
             let display = mac::Display::create(width, height, number)?;
-            Ok(Self { id: display.id, _display: display })
+            Ok(Self { id: display.id, size: (width, height), _display: display })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -41,14 +42,30 @@ impl VirtualDisplay {
         self.id
     }
 
-    /// The display as screen capture sees it. A new display takes a moment
-    /// to be announced, so this waits up to `patience` for it.
+    /// The display as screen capture sees it, once macOS lists it at its
+    /// full size. For a moment after it is made, macOS may list it as 1x1
+    /// pixel: a viewer told that size would show a dot.
+    pub fn ready(&self) -> Option<Monitor> {
+        self.listed().filter(|m| (m.width().ok(), m.height().ok()) == (Some(self.size.0), Some(self.size.1)))
+    }
+
+    /// The display as screen capture sees it, at whatever size it has now.
+    fn listed(&self) -> Option<Monitor> {
+        Monitor::all().ok()?.into_iter().find(|m| m.id().ok() == Some(self.id))
+    }
+
+    /// Wait up to `patience` for the display to be `ready`. Only from a
+    /// thread that is not an app's main thread: an app learns of new
+    /// displays through that thread. After `patience`, gives the display as
+    /// it is listed, if it is.
     pub fn monitor(&self, patience: Duration) -> Option<Monitor> {
         let deadline = Instant::now() + patience;
         loop {
-            let found = Monitor::all().ok().and_then(|all| all.into_iter().find(|m| m.id().ok() == Some(self.id)));
-            if found.is_some() || Instant::now() >= deadline {
-                return found;
+            if let Some(monitor) = self.ready() {
+                return Some(monitor);
+            }
+            if Instant::now() >= deadline {
+                return self.listed();
             }
             std::thread::sleep(Duration::from_millis(100));
         }

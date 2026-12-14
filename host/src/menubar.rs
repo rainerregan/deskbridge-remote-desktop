@@ -668,15 +668,14 @@ mod mac {
         /// Once macOS lists the new second display, tell viewers about it.
         fn look_for_second(&mut self) {
             let (Some(since), Some(display)) = (self.second_unlisted, &self.second) else { return };
-            let id = display.id();
-            if Monitor::all().is_ok_and(|all| all.iter().any(|m| m.id().ok() == Some(id))) {
+            if display.ready().is_some() {
                 log::info!("macOS lists the second display, {:.1} s after it was made", since.elapsed().as_secs_f64());
                 self.second_unlisted = None;
                 // Viewers come back and find it among the displays.
                 self.hub.hang_up();
             } else if since.elapsed() > Duration::from_secs(15) {
-                log::warn!("macOS made the second display but does not list it");
-                self.second_problem = Some("macOS made the display but does not list it".into());
+                log::warn!("macOS made the second display but does not list it at its size");
+                self.second_problem = Some("macOS made the display but does not list it at its size".into());
                 self.second_unlisted = None;
             }
         }
