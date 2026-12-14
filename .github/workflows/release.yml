@@ -46,7 +46,9 @@ jobs:
 
   macos:
     needs: draft
-    runs-on: macos-latest
+    # Builds one app for both kinds of Mac. On an Intel Mac, because GitHub's
+    # Apple Silicon Macs have often been too busy to take a job at all.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - name: Set up Rust
