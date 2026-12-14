@@ -190,7 +190,8 @@ impl Finder {
                     *found = list;
                     changed
                 };
-                if changed || !searched.swap(true, Ordering::AcqRel) {
+                let first = !searched.swap(true, Ordering::AcqRel);
+                if changed || first {
                     woke();
                 }
                 std::thread::sleep(Duration::from_millis(1800));
