@@ -344,6 +344,10 @@ mod mac {
         problem: Option<String>,
         listening: bool,
         second: Option<VirtualDisplay>,
+        /// Since when the second display waits for macOS to list it.
+        second_unlisted: Option<Instant>,
+        /// Why the last second display didn't work, if it didn't.
+        second_problem: Option<String>,
         tray: Option<TrayIcon>,
         items: Option<Items>,
         /// Whether macOS lets this program record the screen.
@@ -391,6 +395,8 @@ mod mac {
             problem: None,
             listening: false,
             second: None,
+            second_unlisted: None,
+            second_problem: None,
             tray: None,
             items: None,
             may_see: false,
@@ -417,7 +423,8 @@ mod mac {
                 // Woken for a click or a viewer: the timer runs on as it was.
                 _ => return,
             }
-            let pace = if self.check.is_some() { Duration::from_millis(400) } else { Duration::from_secs(5) };
+            let busy = self.check.is_some() || self.second_unlisted.is_some();
+            let pace = if busy { Duration::from_millis(300) } else { Duration::from_secs(5) };
             event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + pace));
         }
 
@@ -483,6 +490,7 @@ mod mac {
             if !self.may_control {
                 self.may_control = may_control(false);
             }
+            self.look_for_second();
             self.refresh();
             if self.check.is_some() {
                 self.check_step(event_loop);
@@ -620,8 +628,14 @@ mod mac {
                         self.show_second(size);
                         self.choices.second_display = size;
                         self.save();
-                        // Viewers come back and find the displays as they now are.
-                        self.hub.hang_up();
+                        if self.second_unlisted.is_some() {
+                            // Look again soon: viewers are told once macOS lists it.
+                            let soon = Instant::now() + Duration::from_millis(300);
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(soon));
+                        } else {
+                            // Viewers come back and find the displays as they now are.
+                            self.hub.hang_up();
+                        }
                     }
                 }
             }
@@ -629,17 +643,41 @@ mod mac {
         }
 
         /// Add the second display, change its size, or take it away.
+        ///
+        /// In an app, macOS updates its list of displays through the main
+        /// thread's run loop, which is this thread. So the new display is
+        /// looked for on the next ticks (`look_for_second`), not waited for
+        /// here: waiting would keep it from ever being listed.
         fn show_second(&mut self, size: Option<(u32, u32)>) {
             // The old one goes first: two would be one too many.
-            self.second = None;
+            (self.second, self.second_unlisted, self.second_problem) = (None, None, None);
             let Some((width, height)) = size else { return };
             match VirtualDisplay::create(width, height, 1) {
-                Ok(display) if display.monitor(Duration::from_secs(5)).is_some() => {
-                    log::info!("added a {width}x{height} second display");
+                Ok(display) => {
+                    log::info!("made a {width}x{height} second display (number {})", display.id());
                     self.second = Some(display);
+                    self.second_unlisted = Some(Instant::now());
                 }
-                Ok(_) => log::warn!("macOS made a {width}x{height} display but does not list it"),
-                Err(e) => log::warn!("no {width}x{height} second display: {e:#}"),
+                Err(e) => {
+                    log::warn!("no {width}x{height} second display: {e:#}");
+                    self.second_problem = Some(format!("{e:#}"));
+                }
+            }
+        }
+
+        /// Once macOS lists the new second display, tell viewers about it.
+        fn look_for_second(&mut self) {
+            let (Some(since), Some(display)) = (self.second_unlisted, &self.second) else { return };
+            let id = display.id();
+            if Monitor::all().is_ok_and(|all| all.iter().any(|m| m.id().ok() == Some(id))) {
+                log::info!("macOS lists the second display, {:.1} s after it was made", since.elapsed().as_secs_f64());
+                self.second_unlisted = None;
+                // Viewers come back and find it among the displays.
+                self.hub.hang_up();
+            } else if since.elapsed() > Duration::from_secs(15) {
+                log::warn!("macOS made the second display but does not list it");
+                self.second_problem = Some("macOS made the display but does not list it".into());
+                self.second_unlisted = None;
             }
         }
     }
@@ -729,6 +767,8 @@ mod mac {
         failures: Vec<String>,
         displays: usize,
         password: String,
+        /// When the step that waits for macOS began.
+        since: Option<Instant>,
     }
 
     impl Check {
@@ -746,6 +786,17 @@ mod mac {
             let Some(mut check) = self.check.take() else { return };
             let displays = || Monitor::all().map_or(0, |all| all.len());
             let saved = |bar: &Self| std::fs::read_to_string(&bar.conf_path).unwrap_or_default();
+            // Some steps wait, tick after tick, for macOS to add or remove
+            // the second display (or to give up).
+            let waiting = match check.step {
+                4 => self.second_unlisted.is_some(),
+                6 => displays() != check.displays && check.since.is_some_and(|since| since.elapsed().as_secs() < 10),
+                _ => false,
+            };
+            if waiting {
+                self.check = Some(check);
+                return;
+            }
             match check.step {
                 0 => {
                     check.notes.push(self.items.as_ref().map_or_else(|| "no menu".into(), Items::text));
@@ -774,16 +825,27 @@ mod mac {
                 }
                 3 => {
                     self.chosen("display-1280x720", event_loop);
-                    check.expect(self.second.is_some(), "a second display can be added from the menu");
-                    check.expect(displays() == check.displays + 1, "macOS lists the second display");
+                    let made = self.second.is_some();
+                    let why = self.second_problem.clone().unwrap_or_default();
+                    check.expect(made, &format!("a second display can be added from the menu {why}"));
+                    check.since = Some(Instant::now());
                 }
                 4 => {
+                    let after = check.since.map_or(0.0, |since| since.elapsed().as_secs_f64());
+                    let why = self.second_problem.clone().unwrap_or_default();
+                    let listed = displays() == check.displays + 1;
+                    check.expect(listed, &format!("macOS lists the second display (after {after:.1} s) {why}"));
+                }
+                5 => {
                     self.chosen("display-off", event_loop);
-                    let gone = Instant::now() + Duration::from_secs(5);
-                    while displays() != check.displays && Instant::now() < gone {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    check.expect(displays() == check.displays, "Off takes the second display away");
+                    check.since = Some(Instant::now());
+                }
+                6 => {
+                    let after = check.since.map_or(0.0, |since| since.elapsed().as_secs_f64());
+                    check.expect(
+                        displays() == check.displays,
+                        &format!("Off takes the second display away (after {after:.1} s)"),
+                    );
                     check.notes.push(format!(
                         "screen recording {}, accessibility {}",
                         if self.may_see { "allowed" } else { "not allowed" },
