@@ -24,6 +24,11 @@ jobs:
         include:
           - name: macOS
             os: macos-latest
+          # GitHub's Apple Silicon Macs are sometimes all taken, and a job
+          # that gets none is cancelled after 15 minutes. An Intel Mac runs
+          # the same checks, and a release is built for both kinds anyway.
+          - name: macOS (Intel)
+            os: macos-15-intel
           - name: Windows
             os: windows-latest
     runs-on: ${{ matrix.os }}
